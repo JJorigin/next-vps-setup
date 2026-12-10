@@ -161,6 +161,8 @@ class ActualAptGuardIdentityTests(unittest.TestCase):
         self.image = self.boot / f"vmlinuz-{ABI}"
         self.image.write_bytes(image_bytes())
         self.image.chmod(0o600)
+        (self.boot / f"config-{ABI}").write_bytes(b"CONFIG_VIRTIO_BALLOON=m\n")
+        (self.boot / f"initrd.img-{ABI}").write_bytes(b"fixture-initrd")
         self.approved = self.root / "protocol-approved"
         self.dpkg_calls = self.root / "dpkg-called"
         self.dpkg_queries = self.root / "query-called"
@@ -274,6 +276,24 @@ apt_guard
             ["bash", "-c", body, "isolated-apt-guard"], env=env, cwd=self.root,
             input=protocol, text=True, capture_output=True, timeout=15,
         )
+
+    def test_actual_guard_refuses_missing_or_unsafe_initramfs_before_purge(self) -> None:
+        initrd = self.boot / f"initrd.img-{ABI}"
+        for mode in ("missing", "empty", "symlink", "writable"):
+            with self.subTest(mode=mode):
+                initrd.unlink(missing_ok=True)
+                if mode == "empty":
+                    initrd.touch()
+                elif mode == "symlink":
+                    initrd.symlink_to(self.image)
+                elif mode == "writable":
+                    initrd.write_bytes(b"invalid")
+                    initrd.chmod(0o666)
+                result = self.run_guard(BUILD)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("initrd.img", result.stderr)
+                self.assertFalse(self.approved.exists())
+                self.assertFalse(self.dpkg_queries.exists())
 
     def test_actual_guard_accepts_matching_target_build_and_exact_protocol(self) -> None:
         proc = self.run_guard(BUILD)

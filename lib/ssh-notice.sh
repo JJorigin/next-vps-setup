@@ -51,6 +51,8 @@ nv_notice_terminal() {
         END{if(bad||nt!=1||np!=1||ns!=1||nf!=1)exit 1; printf "%s\t%s\t%s\t%s",task,phase,status,failed}' "$NV_NOTICE_RECEIPT") || return 1
     IFS=$'\t' read -r task phase status failed <<< "$values"
     [[ $task == "$NV_NOTICE_TASK" ]] || return 1
+    # Keep the serialized legacy hook byte-identical for safe replacement.
+    # shellcheck disable=SC1010
     case $NV_NOTICE_KIND in
         success) [[ $phase == done && $status == complete && $failed == no ]] ;;
         failure) [[ $failed == yes ]] ;;
@@ -246,7 +248,7 @@ nv_notice_install() (
     export LC_ALL=C
     umask 077
     local kind=${2:-} task=${3:-} stage=${4:-} ntp=${5:-} entry=${6:-} swap=${7:-not-recorded}
-    local temp_dir= temp_hook= published_dir=no published_hook=no code first
+    local temp_dir='' temp_hook='' published_dir=no published_hook=no code first
     (( $#==6 || $#==7 )) || { printf 'NOTICE_ERROR: invalid argument count\n' >&2; exit 1; }
     NV_NOTICE_APP=$1
     NV_NOTICE_PROFILE_DIR=${NV_NOTICE_PROFILE_DIR:-/etc/profile.d}

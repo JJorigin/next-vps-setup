@@ -73,6 +73,7 @@ JAIL=$FIXTURE_ROOT/jail.local
 BALLOON_CONF=$FIXTURE_ROOT/balloon.conf
 KIB_PER_GIB=1048576
 BYTES_PER_GIB=1073741824
+SWAP_TOLERANCE_KIB=65536
 SWAP_RESERVE_KIB=$KIB_PER_GIB
 SWAP_PREPARE_KIB=16384
 VERSION=fixture
@@ -181,6 +182,81 @@ prepare_bootstrap_recovery /root/next-vps-setup.sh
         self.assertEqual(self.read_state(self.result)["phase"], "swap")
         self.assertEqual(self.read_state(self.result)["swap_bytes"], "2147483648")
         self.assertEqual(self.calls.read_text(), "LAUNCH\n")
+
+    def test_headless_check_previews_the_same_plan_without_preparing_any_task(self) -> None:
+        sample = r'''
+configured_ssh_port() { printf '56789\n'; }
+memtotal() { printf '2107568\n'; }
+swap_plan() { [[ $1 == 2107568 && $2 == 2147483648 ]] || return 72; printf 'disk\n'; }
+'''
+        before = set(self.root.iterdir())
+        review = self.run_shell(sample + "\ninitialize_task /root/next-vps-setup.sh --check")
+        self.assertIn("CHECK_OK", review.stdout)
+        self.assertIn("计划创建 2 GiB", review.stdout)
+        self.assertEqual(set(self.root.iterdir()), before)
+        self.initialize(sample)
+        self.assertEqual(self.read_state(self.state)["format"], "5")
+        self.assertEqual(self.read_state(self.state)["mem_kib"], "2107568")
+        self.assertEqual(self.read_state(self.state)["swap_bytes"], "2147483648")
+
+    def test_check_rejects_partial_reads_without_creating_a_task(self) -> None:
+        for cmd in ("configured_ssh_port() { echo 56789; return 9; }",
+                    "swap_plan() { echo disk; return 61; }", "memtotal() { echo 2107568; return 65; }",
+                    "detect_ntp() { echo -; return 1; }"):
+            with self.subTest(cmd=cmd):
+                out = self.run_shell("configured_ssh_port() { echo 56789; }\n" + cmd +
+                                     "\ninitialize_task /root/next-vps-setup.sh --check", check=False)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertNotIn("CHECK_OK", out.stdout)
+                self.assertFalse(self.task.exists())
+                self.assertFalse(self.result.exists())
+
+    def test_20_rounding_is_read_only_and_only_for_completed_receipts(self) -> None:
+        self.initialize()
+        self.run_shell(r'''
+parse_state "$STATE_FILE"
+S[mem_kib]=2107568; S[format]=4; S[swap_bytes]=3221225472
+serialize_state > "$RESULT"
+if parse_state "$RESULT"; then exit 91; fi
+S[phase]=done; S[result_status]=complete; S[ntp_status]=unsynchronized
+S[target_kernel]=6.12.113+deb13-cloud-amd64; S[reboot_count]=1; S[balloon]=module
+S[verified_boot]=33333333-3333-4333-8333-333333333333
+S[verified_at]=1790000000; S[config_hashes]=$(printf '%064d' 0)
+S[swap_status]=verified; S[swap_uuid]=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+S[swap_identity]=44444444-4444-4444-8444-444444444444:37
+S[packages]=curl=8.14.1-2,
+serialize_state > "$RESULT"
+parse_state "$RESULT"
+[[ $(swap_summary) == *"3 GiB"* ]]
+S[format]=5
+if validate_state; then exit 92; fi
+S[swap_bytes]=2147483648
+validate_state
+S[format]=4
+if validate_state; then exit 93; fi
+''')
+
+    def test_resume_uses_original_memtotal_when_live_reading_changes_bucket(self) -> None:
+        self.initialize("memtotal() { printf '2162688\n'; }")
+        self.run_shell(r'''
+parse_state "$STATE_FILE"
+memtotal() { printf '2162692\n'; }
+swap_plan() { [[ $1 == 2162688 && $2 == 2147483648 ]] || return 90; printf 'skip-space\n'; }
+phase_swap
+parse_state "$STATE_FILE"
+[[ ${S[mem_kib]} == 2162688 && ${S[swap_bytes]} == 2147483648 && ${S[swap_status]} == skipped ]]
+''')
+
+    def test_preservation_after_reboot_requires_existing_swap_and_active_on_small_vms(self) -> None:
+        for memory, state, success in ((524288, "active", True), (1048576, "configured", False),
+                                       (1048580, "configured", True), (2107568, "none", False),
+                                       (2107568, "error", False), (2107568, "active", True)):
+            with self.subTest(memory=memory, state=state):
+                body = f"S[mem_kib]={memory}\nanswer={state}\n" + r'''
+swap_inventory() { [[ $1 == new ]] || return 95; if [[ $answer == error ]]; then echo active; return 3; fi; echo "$answer"; }
+verify_preserved_swap
+'''
+                self.assertEqual(self.run_shell(body, check=False).returncode == 0, success)
 
     def test_cloud_init_pending_or_error_stops_before_persisting_task(self) -> None:
         for status, exit_code in (("not started", 0), ("running", 2), ("error", 1)):
@@ -324,6 +400,80 @@ publish_swap_directory
 ''')
         self.assertFalse(staged.exists())
         self.assertEqual((self.root / "final-swap" / "swapfile").stat().st_ino, inode)
+
+    def test_memtotal_requires_one_positive_kib_field(self) -> None:
+        body = r'''
+source "$INIT_LIBRARY"
+definition=$(declare -f memtotal)
+eval "${definition//\/proc\/meminfo/$FIXTURE_ROOT/meminfo}"
+memtotal
+'''
+        path = self.root / "meminfo"
+        good = "MemTotal:    2107568 kB\n"
+        path.write_text(good + "MemAvailable: 100000 kB\n")
+        self.assertEqual(self.run_shell(body).stdout, "2107568\n")
+        for content in ("", good * 2, "MemTotal: 0 kB\n", "MemTotal: 1024 MB\n",
+                        "MemTotal: -1 kB\n", "MemTotal: 1024 kB extra\n", "MemTotal: 01 kB\n"):
+            with self.subTest(content=content):
+                path.write_text(content)
+                proc = self.run_shell(body, check=False)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, "")
+
+    def test_sysctl_mask_hides_only_same_name_and_read_failures_stop(self) -> None:
+        body = r'''
+definition=$(declare -f swap_check_tuning_conflicts)
+definition=${definition//\/etc\//$FIXTURE_ROOT/etc/}
+definition=${definition//\/usr\//$FIXTURE_ROOT/usr/}
+definition=${definition//\/run\//$FIXTURE_ROOT/run/}
+definition=${definition//\/sys\/module\//$FIXTURE_ROOT/sys/module/}
+eval "$definition"
+'''
+        local = self.root / "etc/sysctl.d"
+        vendor = self.root / "usr/lib/sysctl.d"
+        local.mkdir(parents=True)
+        vendor.mkdir(parents=True)
+        mask = local / "50-memory.conf"
+        mask.symlink_to("/dev/null")
+        (vendor / mask.name).write_text("vm.swappiness=60\n")
+        call = "\nswap_check_tuning_conflicts new\n"
+        self.run_shell(body + call)
+        self.assertNotEqual(self.run_shell(body + "readlink() { printf /dev/null; return 23; }" + call,
+                                           check=False).returncode, 0)
+        (vendor / "51-memory.conf").write_text("-vm/swappiness = 77\n")
+        self.assertNotEqual(self.run_shell(body + call, check=False).returncode, 0)
+        (vendor / "51-memory.conf").unlink()
+        mask.unlink()
+        self.assertNotEqual(self.run_shell(body + call, check=False).returncode, 0)
+        mask.symlink_to("/dev/null\n")
+        self.assertNotEqual(self.run_shell(body + call, check=False).returncode, 0)
+
+    def test_partial_swap_write_stops_before_format_and_activation(self) -> None:
+        self.initialize()
+        result = self.run_shell(r'''
+parse_state "$STATE_FILE"
+SWAP_DIR=$FIXTURE_ROOT/disk
+SWAP_FILE=$SWAP_DIR/swapfile
+mkdir "$SWAP_DIR"
+S[swap_status]=building
+S[swap_uuid]=33333333-3333-4333-8333-333333333333
+S[swap_identity]=44444444-4444-4444-8444-444444444444:12345
+save_state
+swap_filesystem_check() { :; }
+swap_check_paths() { :; }
+swap_check_tuning_conflicts() { :; }
+swap_usable_kib() { :; }
+swap_require_owned_file() { :; }
+swap_free_kib() { printf '4194304\n'; }
+swap_allocated_kib() { printf '0\n'; }
+swap_inventory() { printf 'none\n'; }
+dd() { printf 'partial' > "$SWAP_FILE"; return 28; }
+mkswap() { printf 'unexpected-format\n' >> "$DANGER_LOG"; return 97; }
+phase_swap
+''', check=False)
+        self.assertEqual(result.returncode, 28, result.stderr)
+        self.assertEqual((self.root / "disk/swapfile").read_bytes(), b"partial")
+        self.assertEqual(self.read_state(self.state)["swap_status"], "building")
 
     def test_prepared_swap_is_reused_and_verified_before_enabling_at_boot(self) -> None:
         self.initialize()

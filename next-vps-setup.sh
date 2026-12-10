@@ -1,10 +1,11 @@
 #!/bin/bash
-# next-vps-setup v2.0 -- local-file installation, root, Debian 13 amd64 VM.
+# next-vps-setup v2.1 -- local-file installation, root, Debian 13 amd64 VM.
+# Preview: bash /root/next-vps-setup.sh --check
 # Run: bash /root/next-vps-setup.sh
 # Inspect: bash /root/next-vps-setup.sh --status
 # Retry after repairing a failure: bash /root/next-vps-setup.sh --resume
 # No passwords, SSH configuration changes, TCP tuning or third-party repositories.
-# Fresh systems only. New disk Swap: MemTotal rounded up to GiB, swappiness 10.
+# New disk Swap: round up to GiB with 64 MiB overage tolerance, minimum 1 GiB.
 
 if [ -z "${BASH_VERSION:-}" ]; then printf '%s\n' 'Use bash /root/next-vps-setup.sh' >&2; exit 2; fi
 if [[ ${BASH_SOURCE[0]:-} != "$0" ]]; then printf '%s\n' 'Do not source this file.' >&2; return 2; fi
@@ -30,10 +31,11 @@ SWAP_UNIT_FILE=/etc/systemd/system/$SWAP_UNIT
 SWAP_SYSCTL=/etc/sysctl.d/99-next-vps-setup.conf
 KIB_PER_GIB=1048576
 BYTES_PER_GIB=1073741824
+SWAP_TOLERANCE_KIB=65536
 SWAP_RESERVE_KIB=$KIB_PER_GIB
 SWAP_PREPARE_KIB=16384
 SWAP_MAX_PAGES=4294967295
-VERSION=2.0
+VERSION=2.1
 declare -A S=()
 IN_REBOOT=no
 BOOTSTRAP_BASE_ID=
@@ -146,6 +148,8 @@ nv_notice_terminal() {
         END{if(bad||nt!=1||np!=1||ns!=1||nf!=1)exit 1; printf "%s\t%s\t%s\t%s",task,phase,status,failed}' "$NV_NOTICE_RECEIPT") || return 1
     IFS=$'\t' read -r task phase status failed <<< "$values"
     [[ $task == "$NV_NOTICE_TASK" ]] || return 1
+    # Keep the serialized legacy hook byte-identical for safe replacement.
+    # shellcheck disable=SC1010
     case $NV_NOTICE_KIND in
         success) [[ $phase == done && $status == complete && $failed == no ]] ;;
         failure) [[ $failed == yes ]] ;;
@@ -341,7 +345,7 @@ nv_notice_install() (
     export LC_ALL=C
     umask 077
     local kind=${2:-} task=${3:-} stage=${4:-} ntp=${5:-} entry=${6:-} swap=${7:-not-recorded}
-    local temp_dir= temp_hook= published_dir=no published_hook=no code first
+    local temp_dir='' temp_hook='' published_dir=no published_hook=no code first
     (( $#==6 || $#==7 )) || { printf 'NOTICE_ERROR: invalid argument count\n' >&2; exit 1; }
     NV_NOTICE_APP=$1
     NV_NOTICE_PROFILE_DIR=${NV_NOTICE_PROFILE_DIR:-/etc/profile.d}
@@ -517,6 +521,13 @@ memtotal() {
 swap_target_bytes() {
     local value=$1
     [[ $value =~ ^[1-9][0-9]{0,14}$ ]] || return 1
+    # Smallest positive whole GiB covering MemTotal minus at most 64 MiB.
+    # Leave raw MemTotal unchanged for the low-memory safety checks.
+    if (( value > SWAP_TOLERANCE_KIB )); then
+        value=$((value - SWAP_TOLERANCE_KIB))
+    else
+        value=1
+    fi
     # At most 15 digits of KiB keeps the result inside signed 64-bit arithmetic.
     printf '%s\n' "$(((1 + (value - 1) / KIB_PER_GIB) * BYTES_PER_GIB))"
 }
@@ -542,7 +553,7 @@ safe_state_parent() {
 safe_entry_path() {
     local path=$1 parent
     [[ $path == /root/*.sh && $path =~ ^/root/[a-zA-Z0-9_./-]+\.sh$ ]] || return 1
-    plain_root_file "$path" || return 1
+    plain_root_file "$path" && [[ $(stat -c %h -- "$path") == 1 ]] || return 1
     [[ $(readlink -e -- "$path") == "$path" ]] || return 1
     parent=${path%/*}
     while :; do
@@ -557,7 +568,7 @@ validate_state_value() {
     local key=$1 value=$2
     [[ -n $value && $value != *[[:cntrl:]]* ]] || return 1
     case $key in
-        format) [[ $value == 3 || $value == 4 ]] ;;
+        format) [[ $value == 3 || $value == 4 || $value == 5 ]] ;;
         task_id) validate_boot_id "$value" ;;
         machine_id) [[ $value =~ ^[a-f0-9]{32}$ ]] ;;
         hostname) validate_hostname "$value" ;;
@@ -596,13 +607,13 @@ validate_state_value() {
 state_keys() {
     printf '%s\n' format task_id machine_id hostname ssh_port kernel_meta target_kernel ntp_unit balloon swap_policy swap_status swap_uuid swap_identity mem_kib phase boot_before last_config_boot reboot_count reboot_wait failed entry_path entry_identity entry_sha worker_sha ssh_policy_sha result_status verified_boot verified_at config_hashes packages
     printf '%s\n' ntp_status
-    if [[ ${S[format]:-4} == 4 ]]; then printf '%s\n' swap_bytes; fi
+    if [[ ${S[format]:-5} != 3 ]]; then printf '%s\n' swap_bytes; fi
 }
 validate_swap_state() {
     local target expected mem_kib=${S[mem_kib]}
     if [[ ${S[format]} == 3 ]]; then
         # Older completed receipts may be read, but never used to resume a job.
-        [[ ${S[phase]} == done && ${S[result_status]} == complete ]] || return 1
+        [[ ${S[phase]} == 'done' && ${S[result_status]} == complete ]] || return 1
         if (( mem_kib <= KIB_PER_GIB )); then
             [[ ${S[swap_policy]} == disk1g && ${S[swap_status]} == verified && ${S[swap_uuid]} != - && ${S[swap_identity]} != - ]]
         else
@@ -610,7 +621,14 @@ validate_swap_state() {
         fi
         return
     fi
-    target=$(swap_target_bytes "${S[mem_kib]}") && [[ ${S[swap_bytes]} == "$target" ]] || return 1
+    if [[ ${S[format]} == 4 ]]; then
+        # 2.0 strictly rounded up. Only read its completed receipts.
+        [[ ${S[phase]} == 'done' && ${S[result_status]} == complete ]] || return 1
+        target=$(((1 + (mem_kib - 1) / KIB_PER_GIB) * BYTES_PER_GIB))
+    else
+        [[ ${S[format]} == 5 ]] && target=$(swap_target_bytes "$mem_kib") || return 1
+    fi
+    [[ ${S[swap_bytes]} == "$target" ]] || return 1
     case ${S[swap_policy]} in
         disk)
             case ${S[swap_status]} in
@@ -727,13 +745,16 @@ installed() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true) == 'in
 ssh_policy_sha() {
     /usr/sbin/sshd -T | awk '$1=="port" || $1=="passwordauthentication" || $1=="permitrootlogin" || $1=="pubkeyauthentication" || $1=="kbdinteractiveauthentication" || $1=="usepam"' | sort | sha256sum | awk '{print $1}'
 }
+configured_ssh_port() {
+    /usr/sbin/sshd -T | awk '$1=="port" {print $2}' | sort -u
+}
 check_ssh() {
     local expected=$1 configured listeners policy_sha
     /usr/sbin/sshd -t || die 'Invalid SSH configuration.'
-    nv_task_require_ssh_boot
-    configured=$(/usr/sbin/sshd -T | awk '$1=="port" {print $2}' | sort -u)
+    nv_task_require_ssh_boot /etc/systemd/system /etc/ssh
+    configured=$(configured_ssh_port) || die '无法读取 SSH 监听端口。'
     [[ $configured == "$expected" ]] || die 'Expected port and SSH configuration disagree, or multiple ports are configured.'
-    listeners=$(ss -H -lntp | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' | sort -u)
+    listeners=$(ss -H -lntp | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' | sort -u) || die '无法核对 SSH 监听状态。'
     [[ $listeners == "$expected" ]] || die 'Actual sshd listeners disagree with the selected port.'
     if [[ -n ${SSH_CONNECTION:-} ]]; then
         local _client _client_port _server server_port rest
@@ -970,7 +991,8 @@ official_apt_archive_name_ok() {
 official_apt_download_file_ok() {
     local uid mode apt_uid
     [[ -f $1 && ! -L $1 && $(stat -c %h -- "$1") == 1 ]] || return 1
-    uid=$(stat -c %u -- "$1"); mode=$(stat -c %a -- "$1"); apt_uid=$(id -u _apt) || return 1
+    uid=$(stat -c %u -- "$1") && mode=$(stat -c %a -- "$1") && apt_uid=$(id -u _apt) || return 1
+    [[ $apt_uid =~ ^[1-9][0-9]*$ ]] || return 1
     [[ $uid == 0 || $uid == "$apt_uid" ]] || return 1
     [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
 }
@@ -982,6 +1004,7 @@ official_apt_collect_paths() {
     # propagate through mapfile/while. Keep names NUL-delimited throughout.
     exec {fd}< <(find -P "$root" -xdev -mindepth 1 -print0) || return 1
     producer=$!
+    # shellcheck disable=SC2034  # Populates the caller's array by nameref.
     mapfile -d '' -t collected <&"$fd" || failed=yes
     exec {fd}<&- || failed=yes
     wait "$producer" || failed=yes
@@ -1059,6 +1082,7 @@ official_apt_check_tree() {
     done
     if (( $# )); then
         local -n validated_paths=$1
+        # shellcheck disable=SC2034  # Returns the checked paths by nameref.
         validated_paths=("${scanned_paths[@]}")
     fi
 }
@@ -1267,9 +1291,17 @@ set_target_kernel() {
     S[target_kernel]=${BASH_REMATCH[1]}
     [[ $(kernel_meta_for_abi "${S[target_kernel]}") == "${S[kernel_meta]}" ]] || die 'Kernel metapackage would change the original kernel flavour.'
     installed "$pkg" || die 'Target kernel package is not fully installed.'
-    [[ -f /boot/vmlinuz-${S[target_kernel]} && -f /boot/initrd.img-${S[target_kernel]} && -r /boot/config-${S[target_kernel]} ]] || die 'Target kernel boot files are missing.'
+    require_boot_files
     check_candidate "$pkg"
     save_state
+}
+require_boot_files() {
+    local stem path
+    for stem in vmlinuz initrd.img config; do
+        path=/boot/$stem-${S[target_kernel]}
+        plain_root_file "$path" && [[ -s $path && -r $path ]] ||
+            die "目标内核启动文件缺失、为空或权限异常，请先检查 $path。"
+    done
 }
 safe_swap_dir() {
     local path=$1 mode
@@ -1376,16 +1408,28 @@ swap_inventory() {
     printf '%s\n' "$result"
 }
 swap_check_tuning_conflicts() {
-    local mode=$1 file value status
+    local mode=$1 file value status name link
+    local -A selected=()
     if [[ -e /sys/module/zswap/parameters/enabled ]]; then
         value=$(cat /sys/module/zswap/parameters/enabled) || die '无法读取 zswap 状态。'
         [[ $value == N || $value == n || $value == 0 ]] || die 'Existing compressed Swap cache is enabled; this disk-only policy does not change it automatically.'
     fi
     for file in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
         [[ -e $file || -L $file ]] || continue
+        # sysctl.d loads only the first file of each name in this directory order.
+        if [[ $file == */sysctl.d/* ]]; then
+            name=${file##*/}
+            [[ -z ${selected[$name]+found} ]] || continue
+            selected["$name"]=1
+        fi
         if [[ $mode == owned && $file == "$SWAP_SYSCTL" ]]; then
             plain_root_file "$file" && cmp -s "$file" <(swap_sysctl_content) || die 'Owned Swap sysctl configuration changed.'
             continue
+        fi
+        # systemd explicitly supports masking a vendor .conf with /dev/null.
+        if [[ $file == */sysctl.d/* && -L $file ]]; then
+            link=$(readlink -n -- "$file" && printf '.') || die "Cannot read sysctl link: $file"
+            if [[ $link == /dev/null. ]]; then continue; fi
         fi
         [[ -f $file && -r $file ]] || die "Cannot read sysctl configuration: $file"
         if grep -Eq '^[[:space:]]*-?vm[./]swappiness[[:space:]]*=' "$file"; then die "Existing swappiness setting conflicts: $file"
@@ -1674,7 +1718,7 @@ publish_config() {
 }
 jail_content() {
     cat <<'JAIL_HEADER'
-# Managed by next-vps-setup v1.3
+# Managed by next-vps-setup
 [sshd]
 enabled = true
 JAIL_HEADER
@@ -1689,7 +1733,7 @@ bantime = -1
 action = nftables[type=multiport, name=sshd, port="%(port)s", protocol=tcp, table=f2b-next-vps-setup]
 JAIL_BODY
 }
-balloon_content() { printf '%s\n' '# Managed by next-vps-setup v1.3' 'blacklist virtio_balloon' 'install virtio_balloon /bin/false'; }
+balloon_content() { printf '%s\n' '# Managed by next-vps-setup' 'blacklist virtio_balloon' 'install virtio_balloon /bin/false'; }
 configure_hostname() {
     local hosts=/etc/hosts tmp=/etc/.next-vps-setup-hosts.${S[task_id]} bytes before current
     if [[ $(hostnamectl --static) != "${S[hostname]}" ]]; then hostnamectl set-hostname "${S[hostname]}"; dirty; fi
@@ -1823,6 +1867,7 @@ request_reboot() {
     submit_reboot
 }
 submit_reboot() {
+    require_boot_files
     check_ssh "${S[ssh_port]}"
     IN_REBOOT=yes
     if ! systemctl reboot --no-block; then
@@ -1874,6 +1919,7 @@ phase_balloon() {
     S[phase]=final; save_state
 }
 verify_configuration() {
+    require_boot_files
     [[ $(uname -r) == "${S[target_kernel]}" ]] || die 'Running kernel differs from target.'
     plain_root_file "/boot/vmlinuz-${S[target_kernel]}" && nv_kernel_image_matches "/boot/vmlinuz-${S[target_kernel]}" "$(uname -r)" "$(uname -v)" || die 'Running kernel build differs from the target boot image.'
     check_ssh "${S[ssh_port]}"
@@ -1885,7 +1931,18 @@ verify_configuration() {
     if [[ ${S[swap_policy]} == disk ]]; then
         [[ ${S[swap_status]} == active || ${S[swap_status]} == verified ]] || die 'Disk Swap preparation is incomplete.'
         verify_swap
+    elif [[ ${S[swap_policy]} == preserve ]]; then
+        verify_preserved_swap
     fi
+}
+verify_preserved_swap() {
+    local inventory memory=${S[mem_kib]}
+    inventory=$(swap_inventory new) || die '重启后无法核查原有 Swap，未修改其配置。'
+    case $inventory in
+        active) return 0 ;;
+        configured) (( memory > KIB_PER_GIB )) && return 0 ;;
+    esac
+    die '重启后未找到可保留的原有 Swap，或低内存机器的 Swap 未启用。请恢复原配置并确认开机生效后再继续。'
 }
 verify_all() {
     verify_configuration
@@ -1941,7 +1998,7 @@ verify_task_files() {
     for file in "$BASE"/* "$BASE"/.[!.]* "$BASE"/..?*; do
         [[ -e $file || -L $file ]] || continue
         case $file in
-            "$WORKER"|"$STATE_FILE"|"$BASE/owner"|"$BASE/next-vps-setup.log") [[ ! -L $file && -f $file ]] || die "Unexpected task file type: $file" ;;
+            "$WORKER"|"$STATE_FILE"|"$BASE/owner"|"$BASE/next-vps-setup.log") plain_root_file "$file" && [[ $(stat -c %h -- "$file") == 1 ]] || die "Unexpected task file type: $file" ;;
             "$BASE/.state-pending") state_stage_file_ok "$file" || die 'Unsafe interrupted state write.' ;;
             "$BASE/swap-staged") [[ ${S[phase]} == swap && ${S[swap_status]} == building ]] && safe_swap_dir "$file" || die 'Unexpected Swap staging directory.' ;;
             *) die "Unknown task residual, automatic deletion refused: $file" ;;
@@ -2029,7 +2086,7 @@ on_worker_error() {
 worker_main() {
     [[ $0 == "$WORKER" ]] || die 'Worker must run from its managed path.'
     plain_root_file "$STATE_FILE" && parse_state "$STATE_FILE" || die 'Invalid or unsafe state file.'
-    [[ ${S[format]} == 4 ]] || die '旧任务必须使用原版本脚本恢复。'
+    [[ ${S[format]} == 5 ]] || die '旧任务必须使用原版本脚本恢复。'
     [[ ${S[machine_id]} == "$(cat /etc/machine-id)" ]] || die 'State belongs to another machine.'
     [[ ${S[failed]} == no ]] || die 'Previous failure requires repair and an explicit --resume; no automatic retry.'
     trap 'on_worker_error "$?"' ERR
@@ -2209,7 +2266,7 @@ prepare_cleanup_recovery() {
     launch_worker
 }
 initialize_task() {
-    local entry=$1 name port meta owner pkg hash memory swap_bytes swap_policy policy_sha apt_root
+    local entry=$1 mode=${2:-start} name port meta owner pkg hash memory swap_bytes swap_policy policy_sha apt_root ntp
     meta=$(kernel_meta_for_abi "$(uname -r)") || die 'Unsupported kernel flavour; only Debian 13 stable cloud/standard amd64 kernels are supported.'
     safe_entry_path "$entry" || die 'Upload a root-owned, non-symlink copy under /root, not writable by other users.'
     [[ ! -e $BASE && ! -L $BASE && ! -e $UNIT_FILE && ! -L $UNIT_FILE ]] || die 'Unknown task files exist; no files were overwritten.'
@@ -2218,12 +2275,17 @@ initialize_task() {
     [[ ! -e $JAIL && ! -L $JAIL && ! -e $BALLOON_CONF && ! -L $BALLOON_CONF ]] || die 'Existing initialization configuration found; this entry is for a fresh system.'
     fresh_fail2ban_preflight
     cloud_init_preflight
-    [[ -t 0 ]] || die 'First run requires an interactive terminal.'
-    nv_ui_heading "next-vps-setup $VERSION · Debian 13 初始化"
-    printf '%s\n\n' '将更新官方软件包、配置基础防护，并自动重启验收。' 'SSH 账号、密码、端口和认证方式保持现有配置。' '网络校时不可用时会提醒并继续。请先确认备份和商家控制台可用。'
-    printf '机器名（例如 hk-vps）: '; IFS= read -r name
-    validate_hostname "$name" || die '机器名格式无效。请使用字母、数字、短横线或点，不要包含空格。'
-    printf '当前实际 SSH 端口（仅核验，不修改）: '; IFS= read -r port
+    if [[ $mode == --check ]]; then
+        nv_ui_heading "next-vps-setup $VERSION · 装机前检查"
+        port=$(configured_ssh_port) || die '无法读取 SSH 配置。'
+    else
+        [[ -t 0 ]] || die 'First run requires an interactive terminal.'
+        nv_ui_heading "next-vps-setup $VERSION · Debian 13 初始化"
+        printf '%s\n\n' '将更新官方软件包、配置基础防护，并自动重启验收。' 'SSH 账号、密码、端口和认证方式保持现有配置。' '网络校时不可用时会提醒并继续执行。请先确认备份和商家控制台可用。'
+        printf '机器名（例如 hk-vps）: '; IFS= read -r name
+        validate_hostname "$name" || die '机器名格式无效。请使用字母、数字、短横线或点，不要包含空格。'
+        printf '当前实际 SSH 端口（仅核验，不修改）: '; IFS= read -r port
+    fi
     validate_port "$port" || die 'SSH 端口无效。请输入 1 到 65535 的数字。'
     check_ssh "$port"; check_sources; check_resources
     pkg=linux-image-$(uname -r)
@@ -2232,15 +2294,22 @@ initialize_task() {
     [[ $owner == *'Debian Kernel Team'* ]] || die 'Unknown kernel package maintainer.'
     memory=$(memtotal) && swap_bytes=$(swap_target_bytes "$memory") || die '无法读取有效的 MemTotal。'
     swap_policy=$(swap_plan "$memory" "$swap_bytes") || die 'Swap 预检未通过，系统初始化尚未开始。'
-    hash=$(file_sha "$entry")
+    ntp=$(detect_ntp) || die '无法确认本机校时服务。'
+    hash=$(file_sha "$entry") || die '无法读取初始化脚本。'
     policy_sha=$(ssh_policy_sha) || die 'Cannot read the effective SSH authentication policy.'
-    S=([format]=4 [task_id]="$(cat /proc/sys/kernel/random/uuid)" [machine_id]="$(cat /etc/machine-id)"
-       [hostname]="$name" [ssh_port]="$port" [kernel_meta]="$meta" [target_kernel]=- [ntp_unit]="$(detect_ntp)"
+    printf '系统内存：%s KiB，SSH 端口：%s\n' "$memory" "$port"
+    if [[ $mode == --check ]]; then
+        S=([swap_policy]="$swap_policy" [swap_bytes]="$swap_bytes" [swap_status]=pending)
+        swap_summary
+        printf 'CHECK_OK: 本机预检通过，内核系列 %s。未安装软件、创建 Swap 或安排重启。正式执行时会重新检查。\n' "$meta"
+        return 0
+    fi
+    S=([format]=5 [task_id]="$(cat /proc/sys/kernel/random/uuid)" [machine_id]="$(cat /etc/machine-id)"
+       [hostname]="$name" [ssh_port]="$port" [kernel_meta]="$meta" [target_kernel]=- [ntp_unit]="$ntp"
        [balloon]=pending [swap_policy]="$swap_policy" [swap_bytes]="$swap_bytes" [swap_status]=pending [swap_uuid]=- [swap_identity]=- [mem_kib]="$memory" [phase]=swap
        [boot_before]=- [last_config_boot]="$(boot_id)" [reboot_count]=0 [reboot_wait]=none [failed]=no
        [entry_path]="$entry" [entry_identity]="$(file_identity "$entry")" [entry_sha]="$hash" [worker_sha]="$hash"
        [ssh_policy_sha]="$policy_sha" [result_status]=running [verified_boot]=- [verified_at]=0 [config_hashes]=- [packages]=- [ntp_status]=pending)
-    printf '系统内存：%s KiB\n' "$memory"
     swap_summary
     trap 'on_worker_error "$?"' ERR
     trap 'code=$?; if ((code!=0)); then on_worker_error "$code"; fi' EXIT
@@ -2257,8 +2326,8 @@ initialize_task() {
 
 main() {
     local mode=${1:-start} entry
-    (( $# <= 1 )) || die 'Use no arguments, --status, or --resume.'
-    case $mode in start|--status|--resume|--worker) ;; --help) printf '%s\n' "next-vps-setup $VERSION" '以 root 运行：bash /root/next-vps-setup.sh [--status|--resume]' '无参数开始初始化；--status 查看状态；修复失败原因后用 --resume 继续。'; return 0 ;; *) die '参数无效。使用 --help 查看用法。' ;; esac
+    (( $# <= 1 )) || die 'Use no arguments, --check, --status, or --resume.'
+    case $mode in start|--check|--status|--resume|--worker) ;; --help) printf '%s\n' "next-vps-setup $VERSION" '以 root 运行：bash /root/next-vps-setup.sh [--check|--status|--resume]' '无参数开始初始化。--check 只做装机前检查。--status 查看状态。修复失败原因后用 --resume 继续。'; return 0 ;; *) die '参数无效。使用 --help 查看用法。' ;; esac
     [[ $(id -u) == 0 ]] || die 'Root is required.'
     if [[ $mode == --status ]]; then
         if [[ -e $STATE_FILE || -L $STATE_FILE ]]; then
@@ -2273,11 +2342,14 @@ main() {
     safe_state_parent /var/lib || die 'Unsafe state parent directory; ownership or permissions require inspection.'
     nv_task_lock "$mode"
     if [[ $mode == --worker ]]; then worker_main; return; fi
+    if [[ $mode == --check && ( -e $STATE_FILE || -L $STATE_FILE || -e $RESULT || -L $RESULT ) ]]; then
+        die '本机已有初始化记录，请用 --status 查看原任务。已完成的机器无需重复初始化。'
+    fi
     if [[ $mode == --resume && -e $UNIT_FILE ]]; then nv_task_check_resume "$UNIT"; fi
     entry=$(readlink -e -- "$0") || die 'Execute a regular local file, not stdin or a pipe.'
     if [[ -e $STATE_FILE || -L $STATE_FILE ]]; then
         plain_root_file "$STATE_FILE" && parse_state "$STATE_FILE" || die 'Unsupported or invalid task state; this version cannot resume a different release. No state was changed.'
-        [[ ${S[format]} == 4 ]] || die '旧任务必须使用原版本脚本恢复。'
+        [[ ${S[format]} == 5 ]] || die '旧任务必须使用原版本脚本恢复。'
         [[ ${S[machine_id]} == "$(cat /etc/machine-id)" ]] || die 'State belongs to another machine.'
         print_status
         if [[ $mode == --resume ]]; then
@@ -2304,8 +2376,8 @@ main() {
         fi
         die 'Task preparation or cleanup was interrupted. Retain this receipt and use the identical original file with --resume after inspecting the cause.'
     fi
-    [[ $mode == start ]] || die 'No existing task or receipt.'
+    [[ $mode == start || $mode == --check ]] || die 'No existing task or receipt.'
     [[ $0 == /* && ! -L $0 && -f $0 ]] || die 'Use bash followed by an absolute regular file under /root.'
-    initialize_task "$entry"
+    initialize_task "$entry" "$mode"
 }
 main "$@"

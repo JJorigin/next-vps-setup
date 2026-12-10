@@ -350,6 +350,22 @@ official_apt_exec /usr/bin/env
         self.assertNotEqual(proc.returncode, 0)
         self.assertTrue(path.exists())
 
+    def test_failed_partial_metadata_queries_reject_even_plausible_output(self) -> None:
+        self.run_shell(r'''
+file=$FIXTURE_ROOT/partial-download
+printf 'partial' > "$file"
+chmod 600 "$file"
+official_apt_download_file_ok "$file"
+stat() {
+    if [[ $2 == %u ]]; then printf '0\n'; [[ $fault != uid ]]
+    else command stat "$@"; fi
+}
+id() { command id "$@" && [[ $fault != sandbox ]]; }
+for fault in uid sandbox; do
+    if official_apt_download_file_ok "$file"; then exit 98; fi
+done
+''')
+
     def test_sandbox_owned_partial_and_auxiliary_files_are_allowed(self) -> None:
         self.run_shell("official_apt_prepare")
         name = "deb.debian.org_debian_dists_trixie_InRelease"

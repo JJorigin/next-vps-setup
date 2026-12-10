@@ -494,6 +494,27 @@ verify_target
 '''
         self.assertEqual(self.run_bash(body).stdout.splitlines(), ["local-target", "apt-check", "preserved"])
 
+    def test_sysctl_mask_is_hashed_and_unreadable_or_malformed_links_fail(self) -> None:
+        directory = self.root / "etc/sysctl.d"
+        directory.mkdir(parents=True)
+        mask = directory / "50-memory.conf"
+        body = r'''
+definition=$(declare -f config_hash)
+definition=${definition//\/etc\//$FIXTURE_ROOT/etc/}
+definition=${definition//\/var\//$FIXTURE_ROOT/var/}
+eval "$definition"
+'''
+        empty = self.run_bash(body + "config_hash").stdout
+        mask.symlink_to("/dev/null")
+        masked = self.run_bash(body + "config_hash").stdout
+        self.assertNotEqual(masked, empty)
+        self.assertEqual(self.run_bash(body + "config_hash").stdout, masked)
+        proc = self.run_bash(body + "readlink() { printf /dev/null; return 23; }\nconfig_hash", check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        mask.unlink()
+        mask.symlink_to("/dev/null\n")
+        self.assertNotEqual(self.run_bash(body + "config_hash", check=False).returncode, 0)
+
     def test_config_hash_rejects_stat_failure_in_conditional_context(self) -> None:
         fixture = self.root / "etc/hostname"
         fixture.parent.mkdir()
@@ -809,7 +830,7 @@ resume_task /root/next-vps-kernel-update.sh
     def test_resume_rejects_unfinished_older_tasks_without_changing_their_files(self) -> None:
         destination, body = self.resume_fixture()
         current = destination.read_text(encoding="utf-8")
-        for version in ("1.3", "1.4"):
+        for version in ("1.3", "1.4", "1.5", "2.0"):
             with self.subTest(version=version):
                 old = current.replace(f"version\t{SCRIPT_VERSION}\n", f"version\t{version}\n")
                 if version == "1.3":
@@ -882,6 +903,31 @@ launch() {
 }
 '''
         return result_path, new_task, body
+
+    def test_completed_20_kernel_receipt_can_be_inspected_without_restarting(self) -> None:
+        result, _, body = self.prepare_fixture()
+        result.write_text(result.read_text().replace(f"version\t{SCRIPT_VERSION}\n", "version\t2.0\n"))
+        before = result.read_bytes()
+        proc = self.run_bash(body + "\nprint_previous_status\n")
+        self.assertIn("2.0", proc.stdout)
+        self.assertIn(ABI, proc.stdout)
+        self.assertEqual(result.read_bytes(), before)
+        self.assertFalse(self.calls.exists())
+
+    def test_failed_policy_read_cannot_validate_an_indexed_version(self) -> None:
+        self.run_bash(r'''
+apt_cache() { printf ' *** 1.0 500\n 500 http://deb.debian.org/debian trixie/main amd64 Packages\n'; return 17; }
+if indexed_version linux-image-cloud-amd64 1.0; then exit 92; fi
+''')
+
+    def test_failed_balloon_probe_with_partial_output_cannot_pass(self) -> None:
+        body = self.preserved_fixture() + r'''
+balloon_mode() { printf 'absent\n'; return 7; }
+verify_preserved
+'''
+        proc = self.run_bash(body, check=False)
+        self.assertEqual(proc.returncode, 42)
+        self.assertIn("气球驱动配置", proc.stderr)
 
     def test_prepare_replaces_completed_14_receipt_before_launch(self) -> None:
         result_path, new_task, body = self.prepare_fixture()

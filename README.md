@@ -1,8 +1,8 @@
 # next-vps-setup
 
-**2.0 · 一键 VPS 初始化，适用于 Debian 13。**
+**2.1 · 一键 VPS 初始化，适用于 Debian 13。**
 
-新装系统使用 `next-vps-setup.sh`；以后更新内核使用 `next-vps-kernel-update.sh`。
+新装系统使用 `next-vps-setup.sh`。以后只需更新内核时，使用 [内核维护工具](docs/kernel-update.md)。
 
 两个工具都更新 Debian 官方内核，保留原来的 cloud／标准 amd64 系列，不更换第三方内核。任务使用独立的官方 APT 源和缓存，保留签名校验，不修改现有源文件。已安装的第三方软件仍需自行确认安全性和兼容性。
 
@@ -31,9 +31,20 @@
 | 时间同步 | 尽力启用，无法同步时提醒并继续 |
 | SSH 防护 | Fail2ban：同一来源10分钟内匹配5次失败事件，永久封禁 |
 | 气球驱动 | 禁止模块式 `virtio_balloon` 加载并重启检查，发现内建的 `virtio_balloon` 时停止 |
-| 磁盘 Swap | 按系统识别的内存向上取整到整 GiB，至少 1 GiB。新建时设为 `swappiness=10`、优先级 `10` |
+| 磁盘 Swap | 保留已有 Swap。新建时至少 1 GiB，设置 `vm.swappiness=10`、优先级 `10` |
 
-容量以系统的 `MemTotal` 为准。例如 512 MiB 或 890 MiB 配 1 GiB，1.5 GiB 配 2 GiB，2.5 GiB 配 3 GiB。已有 Swap 会保留。内存不超过 1 GiB 且已有 Swap 配置未启用时，请先确认并启用该配置。
+### Swap 会创建多大
+
+脚本读取 `/proc/meminfo` 中的 `MemTotal`。内存超过整数 GiB **不多于 64 MiB** 时保留该档，超过 64 MiB 才进到下一档。比如 2 GiB 加 64 MiB 仍配 2 GiB，再多一页就配 3 GiB。
+
+| 系统识别的内存示例 | 新建 Swap |
+|---|---|
+| 512 MiB、890 MiB、1 GiB | 1 GiB |
+| 1.5 GiB、2 GiB、2.01 GiB | 2 GiB |
+| 2.5 GiB、3 GiB | 3 GiB |
+| 4 GiB、4.01 GiB | 4 GiB |
+
+已有 Swap 不会被自动扩容或缩小。内存不超过 1 GiB 且已有 Swap 配置未启用时，请先确认并启用该配置。
 
 新建 Swap 需要本地可写的 ext4。预检要求 `/var/lib` 所在分区容纳目标容量，再留 1 GiB 磁盘余量和 16 MiB 准备空间。遇到空间不足或文件系统不支持创建时，内存大于 1 GiB 的机器会跳过新建并继续其他初始化。内存不超过 1 GiB 且无活动 Swap 的机器会在写盘前停止。
 
@@ -50,7 +61,9 @@ apt-get install -y --no-install-recommends --no-remove curl ca-certificates
 
 这一步使用系统现有软件源。若刷新失败或不想使用这些源，请走下方的本地上传方式。
 
-**任务进行期间请用原文件查看状态。下载命令会保留同路径下已有的脚本。请等本机其他 APT 操作完成再启动任务。**
+下方两条下载命令任选一条。命令会核对 2.1 脚本的 SHA256，校验失败或目标文件已存在时停止。请等其他 APT 操作结束后再运行。
+
+**批量装机前建议先预检。** 将下载命令的最后一行改为 `bash /root/next-vps-setup.sh --check`，即可查看 SSH 端口、内核系列和 Swap 计划。预检不安装软件、不创建 Swap、不重启，也不测试软件源连通性。看到 `CHECK_OK` 并核对计划后，直接执行 `bash /root/next-vps-setup.sh`，无需再次下载。
 
 **GitHub 下载**
 
@@ -59,7 +72,8 @@ apt-get install -y --no-install-recommends --no-remove curl ca-certificates
   tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.0/next-vps-setup.sh -o "$tmp" &&
+    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.1/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' '9fa28393edcb6d06a3f1283a0aaeba33cc79ce362daa1864c4dc3c90f74dcb12' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
 ) &&
@@ -73,14 +87,15 @@ bash /root/next-vps-setup.sh
   tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.0/next-vps-setup.sh -o "$tmp" &&
+    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.1/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' '9fa28393edcb6d06a3f1283a0aaeba33cc79ce362daa1864c4dc3c90f74dcb12' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
 ) &&
 bash /root/next-vps-setup.sh
 ```
 
-也可以从 [2.0 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/2.0) 下载脚本，上传到 `/root/next-vps-setup.sh`，再执行以下命令。
+也可以从 [2.1 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/2.1) 下载脚本，上传到 `/root/next-vps-setup.sh`，再执行以下命令。
 
 ```bash
 chmod 700 /root/next-vps-setup.sh &&
@@ -101,7 +116,7 @@ cat /var/lib/next-vps-setup-result.tsv
 
 只有 `phase done`、`result_status complete`、`failed no` 同时满足才表示完成。Swap 跳过和 NTP 未同步会单独提醒。需要查看当前启用的 Swap 时，运行 `swapon --show`。
 
-成功后清理本次脚本、后台任务和临时日志，保留系统配置、Swap、Fail2ban 数据库及结果文件。
+成功后清理本次脚本、后台任务和临时日志，保留系统配置、Swap、Fail2ban 数据库及结果文件。校时状态记录的是验收时的结果，当前状态可用 `timedatectl` 查看。
 
 ## 后续内核维护
 
@@ -114,7 +129,8 @@ cat /var/lib/next-vps-setup-result.tsv
   tmp=$(mktemp /root/.next-vps-kernel-update.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.0/next-vps-kernel-update.sh -o "$tmp" &&
+    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.1/next-vps-kernel-update.sh -o "$tmp" &&
+  printf '%s  %s\n' '97786b8c50c3939147e66419a20b10e425cae475689e9705d93ea7f0cdfac25d' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-kernel-update.sh
 ) &&

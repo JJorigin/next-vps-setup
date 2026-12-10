@@ -118,7 +118,7 @@ class InitializerSwapPolicyTests(unittest.TestCase):
     def run_policy(self, body: str, *args: str) -> subprocess.CompletedProcess[str]:
         source = SCRIPT.read_text(encoding="utf-8")
         constants = "\n".join(re.findall(
-            r"(?m)^(?:KIB_PER_GIB|BYTES_PER_GIB|SWAP_(?:RESERVE_KIB|PREPARE_KIB|MAX_PAGES))=[0-9A-Z_$]+$", source
+            r"(?m)^(?:KIB_PER_GIB|BYTES_PER_GIB|SWAP_(?:TOLERANCE_KIB|RESERVE_KIB|PREPARE_KIB|MAX_PAGES))=[0-9A-Z_$]+$", source
         ))
         helpers = "".join(map(function_source, ("swap_target_bytes", "swap_usable_kib", "swap_plan")))
         bootstrap = (
@@ -131,17 +131,27 @@ class InitializerSwapPolicyTests(unittest.TestCase):
             text=True, capture_output=True, timeout=10,
         )
 
-    def test_swap_target_uses_integer_gib_boundaries(self) -> None:
+    def test_swap_target_real_2g_guest_before_and_after_reboot(self) -> None:
+        for kib in (2107568, 2107564):
+            with self.subTest(kib=kib):
+                result = self.run_policy('\nswap_target_bytes "$1"', str(kib))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "2147483648\n")
+
+    def test_swap_target_gib_boundaries_and_inclusive_64mib_tolerance(self) -> None:
         gib_kib, gib_bytes = 1048576, 1073741824
         samples = [(475784, 1), (524288, 1), (890 * 1024, 1), (1572864, 2), (2621440, 3)]
-        for whole in (1, 2, 4):
-            samples.extend(((whole * gib_kib - 4, whole), (whole * gib_kib, whole), (whole * gib_kib + 4, whole + 1)))
+        samples.extend(((1, 1), (65536, 1), (65540, 1), (999999999999999, 953674317)))
+        for whole in (1, 2, 3, 4, 8, 16, 64):
+            edge = whole * gib_kib
+            samples.extend((edge + offset, whole) for offset in (-4, 0, 4, 65532, 65536))
+            samples.extend((edge + offset, whole + 1) for offset in (65537, 65540, 524288))
         for kib, expected in samples:
             with self.subTest(kib=kib):
                 proc = self.run_policy('\nswap_target_bytes "$1"', str(kib))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stdout, f"{expected * gib_bytes}\n")
-        for invalid in ("", "0", "00", "010", "-1", "1048576 kB", "1234567890123456"):
+        for invalid in ("", "0", "00", "010", "-1", "1048576 kB", "1234567890123456", "1+2", "1\n2", "2.01"):
             with self.subTest(invalid=invalid):
                 proc = self.run_policy('\nswap_target_bytes "$1"', invalid)
                 self.assertNotEqual(proc.returncode, 0)
@@ -150,6 +160,7 @@ class InitializerSwapPolicyTests(unittest.TestCase):
     def test_usable_swap_accounts_for_the_header_and_rejects_oversize(self) -> None:
         body = '\ngetconf() { printf "4096\\n"; }\nswap_usable_kib "$1"'
         self.assertEqual(self.run_policy(body, "2147483648").stdout, "2097148\n")
+        self.assertEqual(self.run_policy(body, "3221225472").stdout, "3145724\n")
         proc = self.run_policy(body, str(16 * 1024 ** 4))
         self.assertEqual(proc.returncode, 77)
         self.assertEqual(proc.stdout, "")
@@ -170,6 +181,13 @@ swap_plan "$MEMORY" "$(swap_target_bytes "$MEMORY")"
         # 2 GiB target + 1 GiB reserve + 16 MiB preparation allowance.
         need = 3 * 1048576 + 16384
         cases = (
+            (("2107568", "none", "ext4", str(need)), 0, "disk\n"),
+            (("2162688", "none", "ext4", str(need - 4)), 0, "skip-space\n"),
+            (("2162692", "none", "ext4", str(need)), 0, "skip-space\n"),
+            (("1048576", "none", "ext4", "2097152"), 77, ""),
+            (("1048580", "none", "ext4", "2097152"), 0, "skip-space\n"),
+            (("1114112", "none", "ext4", "2113536"), 0, "disk\n"),
+            (("1114116", "none", "ext4", "2113536"), 0, "skip-space\n"),
             (("1572864", "none", "ext4", str(need)), 0, "disk\n"),
             (("1572864", "none", "ext4", str(need - 1)), 0, "skip-space\n"),
             (("1572864", "none", "xfs", str(need)), 0, "skip-filesystem\n"),

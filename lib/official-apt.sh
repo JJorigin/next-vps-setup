@@ -151,7 +151,8 @@ official_apt_archive_name_ok() {
 official_apt_download_file_ok() {
     local uid mode apt_uid
     [[ -f $1 && ! -L $1 && $(stat -c %h -- "$1") == 1 ]] || return 1
-    uid=$(stat -c %u -- "$1"); mode=$(stat -c %a -- "$1"); apt_uid=$(id -u _apt) || return 1
+    uid=$(stat -c %u -- "$1") && mode=$(stat -c %a -- "$1") && apt_uid=$(id -u _apt) || return 1
+    [[ $apt_uid =~ ^[1-9][0-9]*$ ]] || return 1
     [[ $uid == 0 || $uid == "$apt_uid" ]] || return 1
     [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
 }
@@ -163,6 +164,7 @@ official_apt_collect_paths() {
     # propagate through mapfile/while. Keep names NUL-delimited throughout.
     exec {fd}< <(find -P "$root" -xdev -mindepth 1 -print0) || return 1
     producer=$!
+    # shellcheck disable=SC2034  # Populates the caller's array by nameref.
     mapfile -d '' -t collected <&"$fd" || failed=yes
     exec {fd}<&- || failed=yes
     wait "$producer" || failed=yes
@@ -240,6 +242,7 @@ official_apt_check_tree() {
     done
     if (( $# )); then
         local -n validated_paths=$1
+        # shellcheck disable=SC2034  # Returns the checked paths by nameref.
         validated_paths=("${scanned_paths[@]}")
     fi
 }

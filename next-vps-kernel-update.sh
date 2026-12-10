@@ -1,9 +1,9 @@
 #!/bin/bash
-# next-vps-kernel-update 2.0 -- Debian 13 official-kernel maintenance.
+# next-vps-kernel-update 2.1 -- Debian 13 official-kernel maintenance.
 # Save under /root; run with bash and an absolute path. No network tuning.
 # Functions may be sourced by the isolated test harness; main is not then run.
 
-VERSION=2.0
+VERSION=2.1
 BASE=/var/lib/next-vps-kernel-update
 STATE=$BASE/state.tsv
 WORKER=$BASE/worker.sh
@@ -127,6 +127,8 @@ nv_notice_terminal() {
         END{if(bad||nt!=1||np!=1||ns!=1||nf!=1)exit 1; printf "%s\t%s\t%s\t%s",task,phase,status,failed}' "$NV_NOTICE_RECEIPT") || return 1
     IFS=$'\t' read -r task phase status failed <<< "$values"
     [[ $task == "$NV_NOTICE_TASK" ]] || return 1
+    # Keep the serialized legacy hook byte-identical for safe replacement.
+    # shellcheck disable=SC1010
     case $NV_NOTICE_KIND in
         success) [[ $phase == done && $status == complete && $failed == no ]] ;;
         failure) [[ $failed == yes ]] ;;
@@ -322,7 +324,7 @@ nv_notice_install() (
     export LC_ALL=C
     umask 077
     local kind=${2:-} task=${3:-} stage=${4:-} ntp=${5:-} entry=${6:-} swap=${7:-not-recorded}
-    local temp_dir= temp_hook= published_dir=no published_hook=no code first
+    local temp_dir='' temp_hook='' published_dir=no published_hook=no code first
     (( $#==6 || $#==7 )) || { printf 'NOTICE_ERROR: invalid argument count\n' >&2; exit 1; }
     NV_NOTICE_APP=$1
     NV_NOTICE_PROFILE_DIR=${NV_NOTICE_PROFILE_DIR:-/etc/profile.d}
@@ -616,7 +618,8 @@ apt_guard() {
     load_state "$STATE" && [[ ${S[phase]} == purge && ${S[failed]} == no ]] || die 'APT guard has no approved purge state.'
     [[ ${S[machine_id]} == "$(cat /etc/machine-id)" && $(sha "$WORKER") == "${S[script_sha]}" ]] || die 'APT guard identity mismatch.'
     boot_ready "${S[boot_before]}" "$(boot_id)" "${S[target_abi]}" "$(uname -r)" || die 'APT guard cannot verify the new boot.'
-    plain_file "$BOOT_DIR/vmlinuz-${S[target_abi]}" && nv_kernel_image_matches "$BOOT_DIR/vmlinuz-${S[target_abi]}" "$(uname -r)" "$(uname -v)" || die 'APT guard cannot confirm the running target kernel build.'
+    require_boot_files "${S[target_abi]}"
+    nv_kernel_image_matches "$BOOT_DIR/vmlinuz-${S[target_abi]}" "$(uname -r)" "$(uname -v)" || die 'APT guard cannot confirm the running target kernel build.'
     local parsed expected_target installed_meta installed_target dependency inv candidates expected
     installed "${S[meta]}" && installed "${S[target_pkg]}" || die 'APT guard cannot find the installed target and metapackage.'
     installed_meta=$(dpkg-query -W -f='${Version}' "${S[meta]}") || die 'Cannot read the in-transaction metapackage version.'
@@ -645,7 +648,7 @@ value_ok() {
         task_id|boot_before) uuid_ok "$v" ;;
         verified_boot) [[ $v == - ]] || uuid_ok "$v" ;;
         machine_id) [[ $v =~ ^[a-f0-9]{32}$ ]] ;;
-        phase) [[ $v == install || $v == reboot || $v == verify || $v == purge || $v == cleanup || $v == done ]] ;;
+        phase) [[ $v == install || $v == reboot || $v == verify || $v == purge || $v == cleanup || $v == 'done' ]] ;;
         failed|reboot_retry) [[ $v == yes || $v == no ]] ;;
         result_status) [[ $v == running || $v == cleanup_pending || $v == complete ]] ;;
         meta) [[ $v == linux-image-cloud-amd64 || $v == linux-image-amd64 ]] ;;
@@ -691,7 +694,7 @@ validate_state() {
     if [[ ${S[purge_plan]} == - ]]; then
         [[ ${S[purge_sha]} == - && ${S[removed]} == - ]] || return 1
     else
-        [[ ${S[phase]} == purge || ${S[phase]} == cleanup || ${S[phase]} == done ]] || return 1
+        [[ ${S[phase]} == purge || ${S[phase]} == cleanup || ${S[phase]} == 'done' ]] || return 1
         plan_sha=$(purge_plan_digest "${S[purge_plan]}") || return 1
         [[ $plan_sha == "${S[purge_sha]}" ]] || return 1
         if [[ ${S[phase]} == purge ]]; then
@@ -702,11 +705,11 @@ validate_state() {
         fi
     fi
     if [[ ${S[result_status]} != running ]]; then
-        [[ ${S[phase]} == cleanup || ${S[phase]} == done ]] || return 1
+        [[ ${S[phase]} == cleanup || ${S[phase]} == 'done' ]] || return 1
         [[ ${S[verified_boot]} != - && ${S[reboots]} == 1 && ${S[verified_at]} != 0 ]] || return 1
         [[ ${S[verified_boot]} != "${S[boot_before]}" ]] || return 1
     fi
-    [[ ${S[result_status]} != complete || ( ${S[phase]} == done && ${S[failed]} == no ) ]]
+    [[ ${S[result_status]} != complete || ( ${S[phase]} == 'done' && ${S[failed]} == no ) ]]
 }
 load_state() {
     local path=$1 line key value octets size
@@ -760,7 +763,7 @@ previous_complete() {
     local format size
     plain_file "$RESULT" && size=$(stat -c %s -- "$RESULT") && [[ $size =~ ^[0-9]{1,5}$ ]] && (( size <= 32768 )) || return 1
     format=$(receipt_field "$RESULT" format) || return 1
-    [[ ( $format == 1 || $format == 2 ) && $(receipt_field "$RESULT" phase) == done &&
+    [[ ( $format == 1 || $format == 2 ) && $(receipt_field "$RESULT" phase) == 'done' &&
        $(receipt_field "$RESULT" result_status) == complete && $(receipt_field "$RESULT" failed) == no &&
        $(receipt_field "$RESULT" machine_id) == "$(cat /etc/machine-id)" ]] || return 1
     uuid_ok "$(receipt_field "$RESULT" task_id)"
@@ -769,8 +772,8 @@ check_initialization() {
     local size format
     plain_file "$INIT_RESULT" && size=$(stat -c %s -- "$INIT_RESULT") && [[ $size =~ ^[0-9]{1,5}$ ]] &&
         (( size <= 16384 )) && format=$(receipt_field "$INIT_RESULT" format) &&
-        [[ $format == 3 || $format == 4 ]] || die 'A completed, supported next-vps-setup receipt is required.'
-    [[ $(receipt_field "$INIT_RESULT" phase) == done && $(receipt_field "$INIT_RESULT" result_status) == complete && $(receipt_field "$INIT_RESULT" failed) == no ]] || die 'Initialization has not completed.'
+        [[ $format == 3 || $format == 4 || $format == 5 ]] || die 'A completed, supported next-vps-setup receipt is required.'
+    [[ $(receipt_field "$INIT_RESULT" phase) == 'done' && $(receipt_field "$INIT_RESULT" result_status) == complete && $(receipt_field "$INIT_RESULT" failed) == no ]] || die 'Initialization has not completed.'
     [[ $(receipt_field "$INIT_RESULT" machine_id) == "$(cat /etc/machine-id)" ]] || die 'Initialization receipt belongs to another machine.'
     [[ ! -e /var/lib/next-vps-setup && ! -L /var/lib/next-vps-setup &&
        ! -e /etc/systemd/system/next-vps-setup.service && ! -L /etc/systemd/system/next-vps-setup.service ]] ||
@@ -958,7 +961,8 @@ official_apt_archive_name_ok() {
 official_apt_download_file_ok() {
     local uid mode apt_uid
     [[ -f $1 && ! -L $1 && $(stat -c %h -- "$1") == 1 ]] || return 1
-    uid=$(stat -c %u -- "$1"); mode=$(stat -c %a -- "$1"); apt_uid=$(id -u _apt) || return 1
+    uid=$(stat -c %u -- "$1") && mode=$(stat -c %a -- "$1") && apt_uid=$(id -u _apt) || return 1
+    [[ $apt_uid =~ ^[1-9][0-9]*$ ]] || return 1
     [[ $uid == 0 || $uid == "$apt_uid" ]] || return 1
     [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
 }
@@ -970,6 +974,7 @@ official_apt_collect_paths() {
     # propagate through mapfile/while. Keep names NUL-delimited throughout.
     exec {fd}< <(find -P "$root" -xdev -mindepth 1 -print0) || return 1
     producer=$!
+    # shellcheck disable=SC2034  # Populates the caller's array by nameref.
     mapfile -d '' -t collected <&"$fd" || failed=yes
     exec {fd}<&- || failed=yes
     wait "$producer" || failed=yes
@@ -1047,6 +1052,7 @@ official_apt_check_tree() {
     done
     if (( $# )); then
         local -n validated_paths=$1
+        # shellcheck disable=SC2034  # Returns the checked paths by nameref.
         validated_paths=("${scanned_paths[@]}")
     fi
 }
@@ -1230,7 +1236,7 @@ NEXT_VPS_KERNEL_IDENTITY
 
 candidate() { apt_cache policy "$1" | awk '$1=="Candidate:"{n++;v=$2} END{if(n!=1||v=="(none)")exit 1; print v}'; }
 indexed_version() {
-    local pkg=$1 version=$2 output; output=$(apt_cache policy "$pkg")
+    local pkg=$1 version=$2 output; output=$(apt_cache policy "$pkg") || return 1
     awk -v v="$version" '
         $1=="***" && NF==3 {active=($2==v);next}
         NF==2 && $2~/^[0-9]+$/ {active=($1==v);next}
@@ -1278,12 +1284,21 @@ swap_hash() {
         sort | sha256sum | awk '{print $1}'
 }
 config_hash() {
-    local file metadata
+    local file metadata link
     for file in /etc/hostname /etc/localtime /etc/passwd /etc/shadow /etc/group /etc/gshadow \
         /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf /etc/sysctl.conf /etc/sysctl.d/*.conf \
         /etc/modprobe.d/*.conf /etc/fail2ban/jail.d/99-next-vps-setup.local \
         /etc/systemd/system/var-lib-nextvpssetup-swapfile.swap /var/lib/nextvpssetup/owner.tsv; do
         [[ -e $file || -L $file ]] || continue
+        # Hash the mask itself. Reading /dev/null as a regular file is invalid.
+        if [[ $file == /etc/sysctl.d/*.conf && -L $file ]]; then
+            link=$(readlink -n -- "$file" && printf '.') || return 1
+            if [[ $link == /dev/null. ]]; then
+                metadata=$(stat -c '%u:%g:%a' -- "$file") || return 1
+                printf 'masked\0%s\0%s\0' "$file" "$metadata" || return 1
+                continue
+            fi
+        fi
         [[ -f $file && -r $file ]] || return 1
         sha256sum --zero -- "$file" || return 1
         metadata=$(stat -c '%u:%g:%a' -- "$file") || return 1
@@ -1293,7 +1308,7 @@ config_hash() {
 }
 snapshot() {
     /usr/sbin/sshd -t
-    nv_task_require_ssh_boot
+    nv_task_require_ssh_boot /etc/systemd/system /etc/ssh
     systemctl is-active --quiet fail2ban.service || die 'Fail2ban must already be running.'
     ssh_listening && fail2ban-client status sshd >/dev/null || die 'SSH listeners or the SSH jail are not ready.'
     S[services]=ssh.service,fail2ban.service
@@ -1328,12 +1343,22 @@ verify_preserved() {
         sleep 2
     done
     [[ $ready == yes ]] || die 'A previously active critical service did not recover; no automatic service changes were made.'
-    nv_task_require_ssh_boot
-    [[ $(balloon_mode "${S[target_abi]}") != '' && ! -d $SYS_DIR/module/virtio_balloon ]] || die 'Balloon protection failed.'
-    if [[ $(balloon_mode "${S[target_abi]}") == module ]]; then
+    nv_task_require_ssh_boot /etc/systemd/system /etc/ssh
+    local mode
+    mode=$(balloon_mode "${S[target_abi]}") || die '无法读取目标内核的气球驱动配置。'
+    [[ ( $mode == module || $mode == absent ) && ! -d $SYS_DIR/module/virtio_balloon ]] || die 'Balloon protection failed.'
+    if [[ $mode == module ]]; then
         local probe; probe=$(modprobe -n -v virtio_balloon)
         [[ $probe == 'install /bin/false' || $probe == 'install /bin/false '* ]] || die 'Balloon module load prevention is ineffective.'
     fi
+}
+require_boot_files() {
+    local abi=$1 stem path
+    for stem in vmlinuz initrd.img config; do
+        path=$BOOT_DIR/$stem-$abi
+        plain_file "$path" && [[ -s $path && -r $path ]] ||
+            die "目标内核启动文件缺失、为空或权限异常，请先检查 $path。"
+    done
 }
 verify_installed_target() {
     local parsed pkg abi version audit meta_version dependency target_version
@@ -1345,7 +1370,7 @@ verify_installed_target() {
     [[ $pkg == "${S[target_pkg]}" && $abi == "${S[target_abi]}" && $version == "${S[target_version]}" ]] || die 'Installed kernel dependency differs from the recorded target.'
     target_version=$(dpkg-query -W -f='${Version}' "$pkg") || die 'Cannot read the target kernel package version.'
     installed "$pkg" && [[ $target_version == "$version" ]] || die 'Target kernel package is not fully installed at the required version.'
-    [[ -s $BOOT_DIR/vmlinuz-$abi && -s $BOOT_DIR/initrd.img-$abi && -r $BOOT_DIR/config-$abi ]] || die 'Target boot files are missing.'
+    require_boot_files "$abi"
     audit=$(dpkg --audit) || die 'Cannot inspect the dpkg database.'
     [[ -z $audit ]] || die 'dpkg reports incomplete packages.'
     check_kernel_inventory "${S[meta]}" "$pkg" "$version" yes
@@ -1556,7 +1581,7 @@ cleanup() {
     rm -- "$STATE" "$BASE/owner" "$WORKER"
     [[ ! -e $LOG ]] || rm -- "$LOG"
     rmdir -- "$BASE"
-    S[phase]=done; S[result_status]=complete; S[failed]=no; save_to "$RESULT"
+    S[phase]='done'; S[result_status]=complete; S[failed]=no; save_to "$RESULT"
     nv_ui_heading '内核维护已完成 · 新内核启动核验通过'
     note "当前内核：${S[target_abi]}；已清理旧内核；结果：$RESULT"
 }
@@ -1638,7 +1663,7 @@ print_status() {
 print_previous_status() {
     local version meta abi
     previous_complete &&
-        version=$(receipt_field "$RESULT" version) && [[ $version =~ ^1\.(1(\.1)?|[2-5])$ ]] &&
+        version=$(receipt_field "$RESULT" version) && [[ $version =~ ^(1\.(1(\.1)?|[2-5])|2\.0)$ ]] &&
         meta=$(receipt_field "$RESULT" meta) && abi=$(receipt_field "$RESULT" target_abi) &&
         abi_ok "$meta" "$abi" || return 1
     printf '旧版内核维护回执（%s）\n结果：已完成。\n当时核验的内核：%s\n' "$version" "$abi"
@@ -1658,7 +1683,7 @@ prepare() {
     S=([format]=2 [version]="$VERSION" [task_id]="$(cat "$PROC_DIR/sys/kernel/random/uuid")" [machine_id]="$(cat /etc/machine-id)"
        [phase]=install [failed]=no [result_status]=running [meta]="$meta" [meta_version]=- [target_pkg]=- [target_abi]=- [target_version]=-
        [boot_before]="$(boot_id)" [verified_boot]=- [reboots]=0 [reboot_retry]=no [entry]="$entry" [entry_id]="$(identity "$entry")" [script_sha]="$(sha "$entry")"
-       [config_sha]=- [ssh_sha]=- [swap_sha]=- [swappiness]=0 [services]=ssh.service,fail2ban.service [balloon]=absent [removed]=- [verified_at]=0 [purge_sha]=- [purge_plan]=-)
+       [config_sha]=- [ssh_sha]=- [swap_sha]=- [swappiness]=0 [services]='ssh.service,fail2ban.service' [balloon]=absent [removed]=- [verified_at]=0 [purge_sha]=- [purge_plan]=-)
     snapshot
     # Replace an earlier completed receipt before launching the new task, so
     # even a failed worker copy cannot leave the earlier success as this result.
