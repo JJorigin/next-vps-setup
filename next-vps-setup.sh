@@ -1,5 +1,5 @@
 #!/bin/bash
-# next-vps-setup v2.1 -- local-file installation, root, Debian 13 amd64 VM.
+# next-vps-setup v2.2 -- local-file installation, root, Debian 13 amd64 VM.
 # Preview: bash /root/next-vps-setup.sh --check
 # Run: bash /root/next-vps-setup.sh
 # Inspect: bash /root/next-vps-setup.sh --status
@@ -35,7 +35,7 @@ SWAP_TOLERANCE_KIB=65536
 SWAP_RESERVE_KIB=$KIB_PER_GIB
 SWAP_PREPARE_KIB=16384
 SWAP_MAX_PAGES=4294967295
-VERSION=2.1
+VERSION=2.2
 declare -A S=()
 IN_REBOOT=no
 BOOTSTRAP_BASE_ID=
@@ -531,7 +531,7 @@ swap_target_bytes() {
     # At most 15 digits of KiB keeps the result inside signed 64-bit arithmetic.
     printf '%s\n' "$(((1 + (value - 1) / KIB_PER_GIB) * BYTES_PER_GIB))"
 }
-boot_id() { local value; value=$(cat /proc/sys/kernel/random/boot_id); validate_boot_id "$value" || return 1; printf '%s\n' "$value"; }
+boot_id() { local value; value=$(cat /proc/sys/kernel/random/boot_id) && validate_boot_id "$value" || return 1; printf '%s\n' "$value"; }
 file_sha() { sha256sum -- "$1" | awk '{print $1}'; }
 file_identity() { stat -c '%d:%i' -- "$1"; }
 plain_root_file() {
@@ -587,7 +587,7 @@ validate_state_value() {
             # filesystem UUID instead of a boot-dependent device number.
             [[ $value == - || $value =~ ^[0-9]+:[0-9]+$ ]] ||
                 { [[ ${value##*:} =~ ^[1-9][0-9]*$ ]] && validate_boot_id "${value%:*}"; } ;;
-        swap_status) [[ $value == pending || $value == building || $value == prepared || $value == active || $value == verified || $value == preserved || $value == skipped ]] ;;
+        swap_status) [[ $value == pending || $value == building || $value == prepared || $value == active || $value == verified || $value == preserved || $value == preserved-config || $value == skipped ]] ;;
         phase) [[ $value == update || $value == configure || $value == kernel || $value == balloon || $value == swap || $value == final || $value == cleanup || $value == "done" ]] ;;
         boot_before|verified_boot) [[ $value == - ]] || validate_boot_id "$value" ;;
         last_config_boot) validate_boot_id "$value" ;;
@@ -644,7 +644,10 @@ validate_swap_state() {
         preserve|skip-space|skip-filesystem)
             [[ ${S[swap_uuid]} == - && ${S[swap_identity]} == - ]] || return 1
             expected=preserved
-            if [[ ${S[swap_policy]} != preserve ]]; then
+            if [[ ${S[swap_policy]} == preserve && ${S[swap_status]} == preserved-config ]]; then
+                [[ ${S[format]} == 5 ]] && (( mem_kib > KIB_PER_GIB )) || return 1
+                expected=preserved-config
+            elif [[ ${S[swap_policy]} != preserve ]]; then
                 (( mem_kib > KIB_PER_GIB )) || return 1
                 expected=skipped
             fi
@@ -741,7 +744,30 @@ write_state_to() {
 }
 save_state() { write_state_to "$STATE_FILE"; }
 dirty() { S[last_config_boot]=$(boot_id); save_state; }
-installed() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true) == 'install ok installed' ]]; }
+installed() {
+    local state rc
+    state=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || {
+        rc=$?
+        if [[ $rc == 1 && -z $state ]]; then return 1; fi
+        die "dpkg-query 无法确认 $1 的状态，退出码 $rc。请先检查软件包数据库。"
+    }
+    case $state in
+        installed) return 0 ;;
+        not-installed|config-files) return 1 ;;
+        *) die "dpkg-query 返回了异常的软件包状态，请先检查 $1。" ;;
+    esac
+}
+check_kernel_family() {
+    local other
+    case $1 in
+        linux-image-cloud-amd64) other=linux-image-amd64 ;;
+        linux-image-amd64) other=linux-image-cloud-amd64 ;;
+        *) die '无法确认当前的内核系列。' ;;
+    esac
+    if installed "$other"; then
+        die "当前内核与已安装的 $other 属于不同系列。请先核对内核和引导配置。"
+    fi
+}
 ssh_policy_sha() {
     /usr/sbin/sshd -T | awk '$1=="port" || $1=="passwordauthentication" || $1=="permitrootlogin" || $1=="pubkeyauthentication" || $1=="kbdinteractiveauthentication" || $1=="usepam"' | sort | sha256sum | awk '{print $1}'
 }
@@ -820,9 +846,15 @@ check_os() {
         die '无法读取主机名或时区。请先确认系统 D-Bus、systemd-hostnamed 和 systemd-timedated 可用。'
 }
 cloud_init_preflight() {
-    local status manage
+    local status manage rc=0
     if command -v cloud-init >/dev/null 2>&1; then
-        status=$(cloud-init status --long) || true
+        status=$(cloud-init status --long) || rc=$?
+        # cloud-init >= 23.4 uses 2 for recoverable errors on a completed run.
+        if (( rc == 2 )) && [[ ${status%%$'\n'*} == 'status: done' ]]; then
+            printf '%s\n' '提醒：cloud-init 已完成，但有可恢复的错误。请查看 cloud-init status --long。' >&2
+        elif (( rc != 0 )); then
+            die "cloud-init 状态查询返回 $rc，请先检查 cloud-init status --long。"
+        fi
         case ${status%%$'\n'*} in
             'status: disabled') return 0 ;;
             'status: done') ;;
@@ -1491,7 +1523,11 @@ swap_plan() {
     if [[ $existing != none ]]; then
         [[ $existing == active ]] || (( memory > KIB_PER_GIB )) ||
             die '系统已有 Swap 配置，但当前没有活动 Swap。低内存机器请先确认该配置并启用后重试。'
-        printf 'preserve\n'
+        if [[ $existing == configured && ${3:-} == commit ]]; then
+            printf 'preserve-config\n'
+        else
+            printf 'preserve\n'
+        fi
         return
     fi
     swap_check_tuning_conflicts new || return 1
@@ -1630,11 +1666,17 @@ phase_swap() {
     if [[ ${S[swap_status]} == pending ]]; then
         # Recheck the decision immediately before the first Swap write. The
         # target size was already committed and does not depend on live RAM.
-        plan=$(swap_plan "${S[mem_kib]}" "$bytes") || die 'Swap 预检未通过，尚未创建 Swap。'
+        plan=$(swap_plan "${S[mem_kib]}" "$bytes" commit) || die 'Swap 预检未通过，尚未创建 Swap。'
         S[swap_policy]=$plan
+        if [[ $plan == preserve-config ]]; then S[swap_policy]=preserve; fi
         note "$(swap_summary)"
         if [[ $plan != disk ]]; then
-            if [[ $plan == preserve ]]; then S[swap_status]=preserved; else S[swap_status]=skipped; fi
+            case $plan in
+                preserve) S[swap_status]=preserved ;;
+                preserve-config) S[swap_status]=preserved-config ;;
+                skip-space|skip-filesystem) S[swap_status]=skipped ;;
+                *) die '无法确认 Swap 计划。' ;;
+            esac
             S[phase]=update; save_state
             return 0
         fi
@@ -1683,6 +1725,7 @@ phase_swap() {
     note "$(swap_summary)"
 }
 phase_update() {
+    check_kernel_family "${S[kernel_meta]}"
     check_resources; strict_update
     apt_run dist-upgrade -y --no-remove
     apt_install "${S[kernel_meta]}"
@@ -1817,16 +1860,18 @@ wait_fail2ban() {
     die 'Fail2ban did not become ready in 60 seconds.'
 }
 verify_fail2ban() {
-    local value database
+    local value database retry window ban port table
     wait_fail2ban
-    [[ $(systemctl is-enabled fail2ban.service) == enabled ]] || die 'Fail2ban is not persistently enabled.'
-    fail2ban-client status sshd
-    [[ $(fail2ban-client get sshd maxretry) == 5 && $(fail2ban-client get sshd findtime) == 600 && $(fail2ban-client get sshd bantime) == -1 ]] || die 'Fail2ban SSH parameters differ from policy.'
-    [[ $(fail2ban-client get sshd action nftables port) == "${S[ssh_port]}" ]] || die 'Fail2ban action uses the wrong port.'
-    [[ $(fail2ban-client get sshd action nftables table) == f2b-next-vps-setup ]] || die 'Fail2ban action uses an unexpected nftables table.'
-    value=$(fail2ban-client get sshd journalmatch)
+    value=$(systemctl is-enabled fail2ban.service) && [[ $value == enabled ]] || die 'Fail2ban is not persistently enabled.'
+    fail2ban-client status sshd || die '无法读取 Fail2ban SSH 防护状态。'
+    retry=$(fail2ban-client get sshd maxretry) && window=$(fail2ban-client get sshd findtime) &&
+        ban=$(fail2ban-client get sshd bantime) && port=$(fail2ban-client get sshd action nftables port) &&
+        table=$(fail2ban-client get sshd action nftables table) && value=$(fail2ban-client get sshd journalmatch) &&
+        database=$(fail2ban-client get dbfile) || die '无法完整读取 Fail2ban 的生效配置。'
+    [[ $retry == 5 && $window == 600 && $ban == -1 ]] || die 'Fail2ban SSH parameters differ from policy.'
+    [[ $port == "${S[ssh_port]}" ]] || die 'Fail2ban action uses the wrong port.'
+    [[ $table == f2b-next-vps-setup ]] || die 'Fail2ban action uses an unexpected nftables table.'
     [[ $value == *'_COMM=sshd-session'* && $value == *'_SYSTEMD_UNIT=ssh.service'* ]] || die 'Fail2ban journal matching is incomplete.'
-    database=$(fail2ban-client get dbfile)
     grep -Eq '(^|[[:space:]])/var/lib/fail2ban/fail2ban\.sqlite3$' <<< "$database" || die 'Fail2ban is not using the expected persistent database.'
     plain_root_file /var/lib/fail2ban/fail2ban.sqlite3 || die 'Fail2ban persistent database is missing or unsafe.'
     command -v nft >/dev/null || die 'nftables action dependency is missing.'
@@ -1940,9 +1985,9 @@ verify_preserved_swap() {
     inventory=$(swap_inventory new) || die '重启后无法核查原有 Swap，未修改其配置。'
     case $inventory in
         active) return 0 ;;
-        configured) (( memory > KIB_PER_GIB )) && return 0 ;;
+        configured) [[ ${S[swap_status]} == preserved-config ]] && (( memory > KIB_PER_GIB )) && return 0 ;;
     esac
-    die '重启后未找到可保留的原有 Swap，或低内存机器的 Swap 未启用。请恢复原配置并确认开机生效后再继续。'
+    die '原有 Swap 配置丢失，或此前启用的 Swap 在重启后未启用。请恢复原配置并确认开机生效后再继续。'
 }
 verify_all() {
     verify_configuration
@@ -2018,18 +2063,24 @@ cleanup_success() {
         rm -- "$UNIT_FILE"
     fi
     local entry=${S[entry_path]}
-    if [[ -e $entry || -L $entry ]]; then
-        safe_entry_path "$entry" && [[ $(file_identity "$entry") == "${S[entry_identity]}" && $(file_sha "$entry") == "${S[entry_sha]}" ]] || die 'Entry file was replaced; automatic deletion refused.'
-    fi
     # Stage the notice while recovery files still exist. The login hook waits
     # for this same task's durable done/complete receipt before displaying it.
     publish_login_notice success
     official_apt_cleanup
+    # The entry can change during cache cleanup. Check it at the point of use
+    # while the worker and recovery state are still available.
+    local current_id current_sha
+    if [[ -e $entry || -L $entry ]]; then
+        safe_entry_path "$entry" && current_id=$(file_identity "$entry") && current_sha=$(file_sha "$entry") &&
+            [[ $current_id == "${S[entry_identity]}" && $current_sha == "${S[entry_sha]}" ]] ||
+            die 'Entry file was replaced; automatic deletion refused.'
+        rm -- "$entry"
+        sync -f "${entry%/*}"
+    fi
     # Receipt is already durable: recovery after this point is cleanup-only.
     rm -- "$STATE_FILE" "$BASE/owner" "$WORKER"
     [[ ! -e $BASE/next-vps-setup.log ]] || rm -- "$BASE/next-vps-setup.log"
     rmdir -- "$BASE"
-    [[ ! -e $entry ]] || rm -- "$entry"
     [[ ! -e $entry && ! -L $entry && ! -e $BASE && ! -e $UNIT_FILE ]] || die 'Cleanup incomplete; retained receipt allows cleanup recovery.'
     S[phase]='done'; S[result_status]=complete; S[failed]=no
     write_state_to "$RESULT"
@@ -2061,6 +2112,8 @@ UNIT_CONTENT
 on_worker_error() {
     local code=${1:-1}
     trap - ERR EXIT TERM HUP INT
+    # An inherited ERR trap must not write a second receipt from a subshell.
+    (( BASH_SUBSHELL == 0 )) || exit "$code"
     if [[ ${IN_REBOOT:-no} == yes && ( $code == 143 || $code == 129 ) ]]; then exit 0; fi
     [[ $code != 0 ]] || code=1
     bootstrap_temp_cleanup || printf '%s\n' 'Bootstrap temporary file identity changed; it was retained for inspection.' >&2
@@ -2292,6 +2345,7 @@ initialize_task() {
     installed "$pkg" || die 'Running kernel is not owned by the expected Debian kernel package.'
     owner=$(dpkg-query -W -f='${Maintainer}' "$pkg")
     [[ $owner == *'Debian Kernel Team'* ]] || die 'Unknown kernel package maintainer.'
+    check_kernel_family "$meta"
     memory=$(memtotal) && swap_bytes=$(swap_target_bytes "$memory") || die '无法读取有效的 MemTotal。'
     swap_policy=$(swap_plan "$memory" "$swap_bytes") || die 'Swap 预检未通过，系统初始化尚未开始。'
     ntp=$(detect_ntp) || die '无法确认本机校时服务。'

@@ -1,6 +1,6 @@
 # Debian 13 内核维护
 
-`next-vps-kernel-update.sh` 2.1 是 `next-vps-setup` 的配套工具，用于初始化完成后的内核更新。
+`next-vps-kernel-update.sh` 2.2 是 `next-vps-setup` 的配套工具，用于初始化完成后的内核更新。
 
 工具更新 Debian 官方稳定源内核，保留原来的 cloud／标准 amd64 系列，自动重启一次。新启动核验通过后，动态清理旧内核，只保留本次目标内核和原系列元包。原初始化配置和结果文件保留，不执行整套软件包升级。
 
@@ -19,7 +19,7 @@
 
 ## 下载并检查
 
-以下两种方式任选一种。命令会校验 2.1 脚本的 SHA256，并保留同路径下已有的文件。校验失败或文件已存在时停止。
+以下两种方式任选一种。命令会校验 2.2 脚本的 SHA256，并保留同路径下已有的文件。校验失败或文件已存在时停止。
 
 GitHub：
 
@@ -28,8 +28,8 @@ GitHub：
   tmp=$(mktemp /root/.next-vps-kernel-update.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.1/next-vps-kernel-update.sh -o "$tmp" &&
-  printf '%s  %s\n' '97786b8c50c3939147e66419a20b10e425cae475689e9705d93ea7f0cdfac25d' "$tmp" | sha256sum -c - &&
+    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.2/next-vps-kernel-update.sh -o "$tmp" &&
+  printf '%s  %s\n' 'd1f0f1c239e48d3385f3882abbaec6636bdddb7954c2e51797671daa447f6a73' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-kernel-update.sh
 ) &&
@@ -43,15 +43,15 @@ jsDelivr：
   tmp=$(mktemp /root/.next-vps-kernel-update.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.1/next-vps-kernel-update.sh -o "$tmp" &&
-  printf '%s  %s\n' '97786b8c50c3939147e66419a20b10e425cae475689e9705d93ea7f0cdfac25d' "$tmp" | sha256sum -c - &&
+    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.2/next-vps-kernel-update.sh -o "$tmp" &&
+  printf '%s  %s\n' 'd1f0f1c239e48d3385f3882abbaec6636bdddb7954c2e51797671daa447f6a73' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-kernel-update.sh
 ) &&
 bash /root/next-vps-kernel-update.sh --check
 ```
 
-没有 `curl` 或 CA 证书时，可从 [2.1 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/2.1) 下载脚本并上传到 `/root/next-vps-kernel-update.sh`。上传后执行以下命令。
+没有 `curl` 或 CA 证书时，可从 [2.2 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/2.2) 下载脚本并上传到 `/root/next-vps-kernel-update.sh`。上传后执行以下命令。
 
 ```bash
 chmod 700 /root/next-vps-kernel-update.sh &&
@@ -136,7 +136,7 @@ V1.2 若提示 `Swap or swappiness did not persist.`，可能是旧命令误将 
 
 ### 旧版仅在前置检查停止
 
-若旧版仅在 `--check` 提示官方密钥文件不支持，且尚未创建维护任务，可以换成 2.1 再检查。下载命令会保留已有文件，可先将旧脚本改名。Debian 的官方 `.gpg` → `.pgp` 兼容链接无需手动修改。
+若旧版仅在 `--check` 提示官方密钥文件不支持，且尚未创建维护任务，可以换成 2.2 再检查。下载命令会保留已有文件，可先将旧脚本改名。Debian 的官方 `.gpg` → `.pgp` 兼容链接无需手动修改。
 
 ## 下次维护
 

@@ -1,9 +1,9 @@
 #!/bin/bash
-# next-vps-kernel-update 2.1 -- Debian 13 official-kernel maintenance.
+# next-vps-kernel-update 2.2 -- Debian 13 official-kernel maintenance.
 # Save under /root; run with bash and an absolute path. No network tuning.
 # Functions may be sourced by the isolated test harness; main is not then run.
 
-VERSION=2.1
+VERSION=2.2
 BASE=/var/lib/next-vps-kernel-update
 STATE=$BASE/state.tsv
 WORKER=$BASE/worker.sh
@@ -459,9 +459,21 @@ publish_login_notice() {
 }
 sha() { sha256sum -- "$1" | awk '{print $1}'; }
 identity() { stat -c '%d:%i' -- "$1"; }
-installed() { [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]; }
+installed() {
+    local state rc
+    state=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || {
+        rc=$?
+        if [[ $rc == 1 && -z $state ]]; then return 1; fi
+        die "dpkg-query 无法确认 $1 的状态，退出码 $rc。请先检查软件包数据库。"
+    }
+    case $state in
+        installed) return 0 ;;
+        not-installed|config-files) return 1 ;;
+        *) die "dpkg-query 返回了异常的软件包状态，请先检查 $1。" ;;
+    esac
+}
 uuid_ok() { [[ $1 =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]; }
-boot_id() { local v; v=$(cat "$PROC_DIR/sys/kernel/random/boot_id"); uuid_ok "$v" || return 1; printf '%s\n' "$v"; }
+boot_id() { local v; v=$(cat "$PROC_DIR/sys/kernel/random/boot_id") && uuid_ok "$v" || return 1; printf '%s\n' "$v"; }
 plain_file() {
     local mode
     [[ -f $1 && ! -L $1 && $(stat -c %u -- "$1") == 0 && $(stat -c %h -- "$1") == 1 ]] || return 1
@@ -1588,6 +1600,8 @@ cleanup() {
 on_error() {
     local code=${1:-1}
     trap - ERR EXIT TERM HUP INT
+    # Only the parent owns the durable receipt and the login notification.
+    (( BASH_SUBSHELL == 0 )) || exit "$code"
     if [[ $REBOOTING == yes && $code == 143 ]]; then exit 0; fi
     (( code!=0 )) || code=1
     bootstrap_temp_cleanup || printf '%s\n' 'Bootstrap temporary file identity changed; it was retained for inspection.' >&2
@@ -1663,7 +1677,7 @@ print_status() {
 print_previous_status() {
     local version meta abi
     previous_complete &&
-        version=$(receipt_field "$RESULT" version) && [[ $version =~ ^(1\.(1(\.1)?|[2-5])|2\.0)$ ]] &&
+        version=$(receipt_field "$RESULT" version) && [[ $version =~ ^(1\.(1(\.1)?|[2-5])|2\.[01])$ ]] &&
         meta=$(receipt_field "$RESULT" meta) && abi=$(receipt_field "$RESULT" target_abi) &&
         abi_ok "$meta" "$abi" || return 1
     printf '旧版内核维护回执（%s）\n结果：已完成。\n当时核验的内核：%s\n' "$version" "$abi"

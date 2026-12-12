@@ -1,6 +1,6 @@
 # next-vps-setup
 
-**2.1 · 一键 VPS 初始化，适用于 Debian 13。**
+**2.2 · 一键 VPS 初始化，适用于 Debian 13。**
 
 新装系统使用 `next-vps-setup.sh`。以后只需更新内核时，使用 [内核维护工具](docs/kernel-update.md)。
 
@@ -12,7 +12,7 @@
 
 - Debian 13、amd64、systemd 虚拟机，使用 root。
 - `/root` 由 root 独占访问，例如权限为 `0700`。
-- 使用 `initramfs-tools` 和 Debian 标准或 cloud 内核。
+- 使用 `initramfs-tools` 和 Debian 标准或 cloud 内核。请勿同时安装两个系列的内核元包。
 - SSH 登录正常，`ssh.service` 随 `multi-user.target` 开机启动，默认启动目标为 `multi-user.target` 或 `graphical.target`。商家防火墙需放行当前 SSH 端口。
 - 系统 D-Bus 正常，`hostnamectl --static` 和 `timedatectl show -p Timezone --value` 可以正常查询。
 - VPS 可直连 `deb.debian.org` 和 `security.debian.org` 的 TCP 80 出站端口。脚本使用独立的官方 APT 源和签名校验，不继承系统代理。
@@ -44,7 +44,7 @@
 | 2.5 GiB、3 GiB | 3 GiB |
 | 4 GiB、4.01 GiB | 4 GiB |
 
-已有 Swap 不会被自动扩容或缩小。内存不超过 1 GiB 且已有 Swap 配置未启用时，请先确认并启用该配置。
+已有 Swap 不会被自动扩容或缩小。请确认当前启用的 Swap 重启后仍会自动启用。内存不超过 1 GiB 且已有 Swap 配置未启用时，请先确认并启用该配置。
 
 新建 Swap 需要本地可写的 ext4。预检要求 `/var/lib` 所在分区容纳目标容量，再留 1 GiB 磁盘余量和 16 MiB 准备空间。遇到空间不足或文件系统不支持创建时，内存大于 1 GiB 的机器会跳过新建并继续其他初始化。内存不超过 1 GiB 且无活动 Swap 的机器会在写盘前停止。
 
@@ -61,7 +61,7 @@ apt-get install -y --no-install-recommends --no-remove curl ca-certificates
 
 这一步使用系统现有软件源。若刷新失败或不想使用这些源，请走下方的本地上传方式。
 
-下方两条下载命令任选一条。命令会核对 2.1 脚本的 SHA256，校验失败或目标文件已存在时停止。请等其他 APT 操作结束后再运行。
+下方两条下载命令任选一条。命令会核对 2.2 脚本的 SHA256，校验失败或目标文件已存在时停止。请等其他 APT 操作结束后再运行。
 
 **批量装机前建议先预检。** 将下载命令的最后一行改为 `bash /root/next-vps-setup.sh --check`，即可查看 SSH 端口、内核系列和 Swap 计划。预检不安装软件、不创建 Swap、不重启，也不测试软件源连通性。看到 `CHECK_OK` 并核对计划后，直接执行 `bash /root/next-vps-setup.sh`，无需再次下载。
 
@@ -72,8 +72,8 @@ apt-get install -y --no-install-recommends --no-remove curl ca-certificates
   tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.1/next-vps-setup.sh -o "$tmp" &&
-  printf '%s  %s\n' '9fa28393edcb6d06a3f1283a0aaeba33cc79ce362daa1864c4dc3c90f74dcb12' "$tmp" | sha256sum -c - &&
+    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.2/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' '17fb53a2dd25e0b1043a3998db79ba80d2292c1a03f9de423a64cd5a4b383ddf' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
 ) &&
@@ -87,15 +87,15 @@ bash /root/next-vps-setup.sh
   tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.1/next-vps-setup.sh -o "$tmp" &&
-  printf '%s  %s\n' '9fa28393edcb6d06a3f1283a0aaeba33cc79ce362daa1864c4dc3c90f74dcb12' "$tmp" | sha256sum -c - &&
+    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.2/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' '17fb53a2dd25e0b1043a3998db79ba80d2292c1a03f9de423a64cd5a4b383ddf' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
 ) &&
 bash /root/next-vps-setup.sh
 ```
 
-也可以从 [2.1 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/2.1) 下载脚本，上传到 `/root/next-vps-setup.sh`，再执行以下命令。
+也可以从 [2.2 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/2.2) 下载脚本，上传到 `/root/next-vps-setup.sh`，再执行以下命令。
 
 ```bash
 chmod 700 /root/next-vps-setup.sh &&
@@ -129,8 +129,8 @@ cat /var/lib/next-vps-setup-result.tsv
   tmp=$(mktemp /root/.next-vps-kernel-update.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.1/next-vps-kernel-update.sh -o "$tmp" &&
-  printf '%s  %s\n' '97786b8c50c3939147e66419a20b10e425cae475689e9705d93ea7f0cdfac25d' "$tmp" | sha256sum -c - &&
+    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.2/next-vps-kernel-update.sh -o "$tmp" &&
+  printf '%s  %s\n' 'd1f0f1c239e48d3385f3882abbaec6636bdddb7954c2e51797671daa447f6a73' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-kernel-update.sh
 ) &&

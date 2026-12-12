@@ -252,17 +252,132 @@ parse_state "$STATE_FILE"
                                        (1048580, "configured", True), (2107568, "none", False),
                                        (2107568, "error", False), (2107568, "active", True)):
             with self.subTest(memory=memory, state=state):
-                body = f"S[mem_kib]={memory}\nanswer={state}\n" + r'''
+                body = f"S[mem_kib]={memory}\nS[swap_status]=preserved-config\nanswer={state}\n" + r'''
 swap_inventory() { [[ $1 == new ]] || return 95; if [[ $answer == error ]]; then echo active; return 3; fi; echo "$answer"; }
 verify_preserved_swap
 '''
                 self.assertEqual(self.run_shell(body, check=False).returncode == 0, success)
 
+    def test_active_swap_cannot_disappear_behind_a_disabled_unit(self) -> None:
+        self.initialize()
+        proc = self.run_shell(r'''
+parse_state "$STATE_FILE"
+swap_plan() { echo preserve; }
+swap_inventory() { echo active; }
+phase_swap
+parse_state "$STATE_FILE"
+swap_inventory() { echo configured; }
+verify_preserved_swap
+''', check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Swap", proc.stderr)
+        self.assertEqual(self.read_state(self.state)["phase"], "update")
+
+    def test_configured_only_swap_is_distinct_after_resume(self) -> None:
+        self.initialize()
+        self.run_shell(r'''
+parse_state "$STATE_FILE"
+swap_plan() { [[ $3 == commit ]] || return 97; echo preserve-config; }
+phase_swap
+parse_state "$STATE_FILE"
+[[ ${S[swap_status]} == preserved-config && ${S[swap_policy]} == preserve ]]
+swap_inventory() { echo configured; }
+verify_preserved_swap
+''')
+
+    def test_subshell_failure_only_publishes_one_failure(self) -> None:
+        proc = self.initialize('launch_worker() { trap \'on_worker_error "$?"\' ERR; test_output=$(false); }',
+                               check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.calls.read_text(), "notice:failure\n")
+
+    def test_failing_fail2ban_query_cannot_validate_partial_output(self) -> None:
+        proc = self.run_shell(r'''
+wait_fail2ban() { :; }
+systemctl() { echo enabled; }
+S[ssh_port]=56789
+nft() { :; }
+plain_root_file() { [[ $1 == /var/lib/fail2ban/fail2ban.sqlite3 ]]; }
+fail2ban-client() {
+    case "$*" in
+        'status sshd') return 0 ;;
+        'get sshd maxretry') echo 5; return 1 ;;
+        'get sshd findtime') echo 600 ;;
+        'get sshd bantime') echo -1 ;;
+        'get sshd action nftables port') echo 56789 ;;
+        'get sshd action nftables table') echo f2b-next-vps-setup ;;
+        'get sshd journalmatch') echo '_SYSTEMD_UNIT=ssh.service + _COMM=sshd-session' ;;
+        'get dbfile') echo /var/lib/fail2ban/fail2ban.sqlite3 ;;
+        *) echo 'UNEXPECTED'; return 96 ;;
+    esac
+}
+verify_fail2ban
+''', check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("无法完整读取 Fail2ban", proc.stderr)
+
+    def test_cleanup_rechecks_entry_after_apt_cleanup(self) -> None:
+        proc = self.run_shell(r'''
+S=([result_status]=cleanup_pending [entry_path]="$FIXTURE_ROOT/uploaded.sh")
+S[entry_identity]=$(file_identity "${S[entry_path]}")
+S[entry_sha]=$(file_sha "${S[entry_path]}")
+safe_entry_path() { [[ $1 == "$FIXTURE_ROOT/uploaded.sh" ]]; }
+verify_configuration() { :; }
+snapshot_result() { :; }
+verify_task_files() { :; }
+write_state_to() { :; }
+official_apt_cleanup() { printf 'replacement' > "$FIXTURE_ROOT/uploaded.sh"; }
+mkdir "$BASE"
+touch "$STATE_FILE" "$BASE/owner" "$WORKER"
+cleanup_success
+''', check=False)
+        self.assertTrue(self.entry.exists())
+        self.assertEqual(self.entry.read_text(), "replacement")
+        self.assertIn("Entry file was replaced", proc.stderr)
+        self.assertTrue(self.state.exists())
+
+    def test_mixed_kernel_meta_stops_before_task_creation(self) -> None:
+        proc = self.initialize('installed() { return 0; }', check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.result.exists())
+        self.assertFalse(self.task.exists())
+
+    def test_failed_dpkg_query_cannot_be_treated_as_healthy_or_missing(self) -> None:
+        for output in ("", "installed", "install ok installed"):
+            proc = self.run_shell(f"OUTPUT='{output}'\n" + r'''
+source "$INIT_LIBRARY"
+die() { printf '%s\n' "$*" >&2; exit 77; }
+dpkg-query() { printf '%s' "$OUTPUT"; return 2; }
+if installed fail2ban; then :; fi
+''', check=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("dpkg-query", proc.stderr)
+
+    def test_boot_identity_requires_a_successful_read(self) -> None:
+        self.run_shell(r'''
+source "$INIT_LIBRARY"
+cat() { printf '11111111-1111-4111-8111-111111111111\n'; return 1; }
+if value=$(boot_id); then exit 83; fi
+[[ -z $value ]]
+''')
+
+    def test_cloud_init_recoverable_error_warns_and_allows_completed_instance(self) -> None:
+        proc = self.run_shell(r'''
+cloud-init() {
+    if [[ $1 == status ]]; then echo 'status: done'; return 2; fi
+    echo false
+}
+cloud_init_preflight
+''')
+        self.assertIn("可恢复", proc.stderr)
+
     def test_cloud_init_pending_or_error_stops_before_persisting_task(self) -> None:
-        for status, exit_code in (("not started", 0), ("running", 2), ("error", 1)):
-            with self.subTest(status=status):
-                proc = self.initialize(
-                    f"cloud-init() {{ printf 'status: {status}\\n'; return {exit_code}; }}",
+        for status, exit_code in (("not started", 0), ("running", 2), ("error", 1),
+                                  ("done", 1), ("disabled", 1), ("done", 127)):
+            with self.subTest(status=status, rc=exit_code):
+                proc = self.run_shell(
+                    f"cloud-init() {{ printf 'status: {status}\\n'; return {exit_code}; }}\n"
+                    "configured_ssh_port() { echo 56789; }\ninitialize_task /root/next-vps-setup.sh --check",
                     check=False,
                 )
                 self.assertNotEqual(proc.returncode, 0)

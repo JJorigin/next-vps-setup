@@ -176,7 +176,7 @@ getconf() { printf '4096\n'; }
 swap_mount_field() { printf '%s\n' "$FILESYSTEM"; }
 swap_ext4_device_check() { :; }
 swap_free_kib() { printf '%s\n' "$FREE_KIB"; }
-swap_plan "$MEMORY" "$(swap_target_bytes "$MEMORY")"
+swap_plan "$MEMORY" "$(swap_target_bytes "$MEMORY")" "${6:-preview}"
 '''
         # 2 GiB target + 1 GiB reserve + 16 MiB preparation allowance.
         need = 3 * 1048576 + 16384
@@ -196,6 +196,8 @@ swap_plan "$MEMORY" "$(swap_target_bytes "$MEMORY")"
             (("524288", "active", "ext4", str(need)), 0, "preserve\n"),
             (("524288", "configured", "ext4", str(need)), 77, ""),
             (("1572864", "configured", "ext4", str(need)), 0, "preserve\n"),
+            (("1572864", "configured", "ext4", str(need), "yes", "commit"), 0, "preserve-config\n"),
+            (("1572864", "active", "ext4", str(need), "yes", "commit"), 0, "preserve\n"),
             (("1572864", "error", "ext4", str(need)), 1, ""),
             (("1572864", "none", "ext4", str(need), "no"), 1, ""),
         )

@@ -14,6 +14,21 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ("README.md", "docs/kernel-update.md")
 
 
+def documented_script(name):
+    # A -dev checkout still documents the last public release. Test the
+    # immutable tagged bytes, not a simulated checksum or a network download.
+    data = (ROOT / name).read_bytes()
+    dev = re.search(rb"(?m)^VERSION=([0-9]+\.[0-9]+)-dev$", data)
+    if not dev:
+        return data
+    version = dev.group(1).decode()
+    tagged = subprocess.check_output(
+        ["git", "show", f"refs/tags/{version}:{name}"], cwd=ROOT, timeout=10)
+    if b"VERSION=" + dev.group(1) not in tagged.splitlines():
+        raise ValueError("tag and public script version disagree")
+    return tagged
+
+
 def examples():
     for path in DOCS:
         for block in re.findall(r"(?ms)^```bash\n(.*?)^```$",
@@ -29,7 +44,7 @@ class InstallDocsTests(unittest.TestCase):
                 continue
             name = re.search(r"^bash /root/(\S+\.sh)(?: |$)", block, re.M).group(1)
             self.assertIn(name, ("next-vps-setup.sh", "next-vps-kernel-update.sh"))
-            data = (ROOT / name).read_bytes()
+            data = documented_script(name)
             version = re.search(rb"(?m)^VERSION=([0-9]+\.[0-9]+)$", data).group(1).decode()
             digest = hashlib.sha256(data).hexdigest()
             service = "raw" if "raw.githubusercontent.com" in block else "cdn"
@@ -87,12 +102,14 @@ mv() {
             # Take only the download subshell, excluding every bash invocation.
             download, start = block.split("\n) &&\n", 1)
             name = start.split()[1].split("/")[-1]
-            source = ROOT / name
             self.assertIn(name, ("next-vps-setup.sh", "next-vps-kernel-update.sh"))
+            data = documented_script(name)
             snippet = bootstrap + download.replace("/root/", '"$TEST_DIR"/') + "\n)\n"
             for case in ("ok", "corrupt", "failed", "exists", "broken-link"):
                 with self.subTest(script=name, case=case), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
                     target = Path(tmp) / name
+                    source = Path(tmp) / "source"
+                    source.write_bytes(data)
                     if case == "exists":
                         target.write_bytes(b"preserve")
                     if case == "broken-link":

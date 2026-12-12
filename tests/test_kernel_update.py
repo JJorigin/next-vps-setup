@@ -830,7 +830,7 @@ resume_task /root/next-vps-kernel-update.sh
     def test_resume_rejects_unfinished_older_tasks_without_changing_their_files(self) -> None:
         destination, body = self.resume_fixture()
         current = destination.read_text(encoding="utf-8")
-        for version in ("1.3", "1.4", "1.5", "2.0"):
+        for version in ("1.3", "1.4", "1.5", "2.0", "2.1"):
             with self.subTest(version=version):
                 old = current.replace(f"version\t{SCRIPT_VERSION}\n", f"version\t{version}\n")
                 if version == "1.3":
@@ -913,6 +913,24 @@ launch() {
         self.assertIn(ABI, proc.stdout)
         self.assertEqual(result.read_bytes(), before)
         self.assertFalse(self.calls.exists())
+
+    def test_installed_distinguishes_absence_from_query_errors(self) -> None:
+        body = r'''
+dpkg-query() { printf '%s' "$OUTPUT"; return "$RC"; }
+OUTPUT=$1 RC=$2
+if installed linux-image-amd64; then echo present; else echo missing; fi
+'''
+        for output, rc, expected in (("installed", "0", "present"), ("", "1", "missing"),
+                                     ("config-files", "0", "missing"), ("installed", "2", None),
+                                     ("", "2", None), ("", "0", None), ("installed", "1", None)):
+            with self.subTest(output=output, rc=rc):
+                p = self.run_bash(body, output, rc, check=False)
+                if expected:
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(p.stdout.strip(), expected)
+                else:
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("dpkg-query", p.stderr)
 
     def test_failed_policy_read_cannot_validate_an_indexed_version(self) -> None:
         self.run_bash(r'''
@@ -1231,6 +1249,23 @@ purge_old() { printf 'PURGE\n' >> "$CALLS"; S[phase]=cleanup; }
 cleanup() { printf 'CLEANUP\n' >> "$CALLS"; }
 '''
         )
+
+    def test_failed_boot_read_cannot_authorize_purge(self) -> None:
+        self.run_bash(r'''
+cat() { printf '11111111-1111-4111-8111-111111111111\n'; return 1; }
+if value=$(boot_id); then exit 83; fi
+[[ -z $value ]]
+''')
+
+    def test_worker_command_substitution_records_failure_only_once(self) -> None:
+        proc = self.run_bash(self.worker_sandbox("verify", "1", AFTER) + r'''
+save_to() { printf 'saved:%s\n' "${S[failed]}" >> "$CALLS"; }
+publish_login_notice() { printf 'notice:%s\n' "$1" >> "$CALLS"; }
+verify_target() { query=$(false); }
+worker
+''', check=False)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(self.calls.read_text().splitlines(), ["saved:yes", "notice:failure"])
 
     def test_worker_requests_one_reboot_and_does_not_continue_to_purge(self) -> None:
         self.run_bash(self.worker_sandbox("reboot", "0", BEFORE) + "\nworker")
