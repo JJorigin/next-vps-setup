@@ -14,19 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ("README.md", "docs/kernel-update.md")
 
 
-def documented_script(name):
-    # A -dev checkout still documents the last public release. Test the
-    # immutable tagged bytes, not a simulated checksum or a network download.
-    data = (ROOT / name).read_bytes()
-    dev = re.search(rb"(?m)^VERSION=([0-9]+\.[0-9]+)-dev$", data)
-    if not dev:
-        return data
-    version = dev.group(1).decode()
-    tagged = subprocess.check_output(
-        ["git", "show", f"refs/tags/{version}:{name}"], cwd=ROOT, timeout=10)
-    if b"VERSION=" + dev.group(1) not in tagged.splitlines():
-        raise ValueError("tag and public script version disagree")
-    return tagged
+def download_name(block):
+    return re.search(r'mv -T .* /root/([^/\s]+\.sh)$', block, re.M).group(1)
 
 
 def examples():
@@ -42,9 +31,9 @@ class InstallDocsTests(unittest.TestCase):
         for path, block in examples():
             if "curl -fL" not in block:
                 continue
-            name = re.search(r"^bash /root/(\S+\.sh)(?: |$)", block, re.M).group(1)
+            name = download_name(block)
             self.assertIn(name, ("next-vps-setup.sh", "next-vps-kernel-update.sh"))
-            data = documented_script(name)
+            data = (ROOT / name).read_bytes()
             version = re.search(rb"(?m)^VERSION=([0-9]+\.[0-9]+)$", data).group(1).decode()
             digest = hashlib.sha256(data).hexdigest()
             service = "raw" if "raw.githubusercontent.com" in block else "cdn"
@@ -58,10 +47,21 @@ class InstallDocsTests(unittest.TestCase):
         self.assertCountEqual(seen, [
             ("README.md", "next-vps-setup.sh", "raw"),
             ("README.md", "next-vps-setup.sh", "cdn"),
-            ("README.md", "next-vps-kernel-update.sh", "raw"),
             ("docs/kernel-update.md", "next-vps-kernel-update.sh", "raw"),
             ("docs/kernel-update.md", "next-vps-kernel-update.sh", "cdn"),
         ])
+
+    def test_download_never_initializes_a_migrating_server(self):
+        blocks = [block.strip() for path, block in examples() if path == "README.md"]
+        for block in blocks:
+            if "curl -fL" in block:
+                self.assertTrue(block.endswith("\n)"))
+                self.assertNotIn("bash /root/", block)
+        upgrade = "bash /root/next-vps-setup.sh --enable-ssh-follow"
+        self.assertEqual(blocks.count(upgrade), 2)
+        self.assertLess(blocks.index(upgrade), blocks.index("systemctl reboot"))
+        self.assertEqual(blocks[blocks.index("systemctl reboot") + 1], upgrade)
+        self.assertIn("bash /root/next-vps-setup.sh --check", blocks)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
     def test_documented_shell_syntax(self):
@@ -100,10 +100,12 @@ mv() {
             if "curl -fL" not in block:
                 continue
             # Take only the download subshell, excluding every bash invocation.
-            download, start = block.split("\n) &&\n", 1)
-            name = start.split()[1].split("/")[-1]
+            download, tail = block.split("\n)", 1)
+            name = download_name(block)
+            if tail.strip():
+                self.assertEqual(tail, f" &&\nbash /root/{name} --check\n")
             self.assertIn(name, ("next-vps-setup.sh", "next-vps-kernel-update.sh"))
-            data = documented_script(name)
+            data = (ROOT / name).read_bytes()
             snippet = bootstrap + download.replace("/root/", '"$TEST_DIR"/') + "\n)\n"
             for case in ("ok", "corrupt", "failed", "exists", "broken-link"):
                 with self.subTest(script=name, case=case), tempfile.TemporaryDirectory(dir="/tmp") as tmp:

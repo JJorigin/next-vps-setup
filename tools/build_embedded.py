@@ -20,6 +20,7 @@ HELPERS = (
     ("task-lock", "lib/task-lock.sh", "# BEGIN EMBEDDED task-lock", "# END EMBEDDED task-lock"),
     ("official-apt", "lib/official-apt.sh", "# BEGIN NEXT-VPS OFFICIAL APT VIEW", "# END NEXT-VPS OFFICIAL APT VIEW"),
     ("kernel-identity", "lib/kernel-identity.sh", "# BEGIN EMBEDDED kernel-identity", "# END EMBEDDED kernel-identity"),
+    ("ssh-follow", "lib/ssh-follow.sh", "# BEGIN EMBEDDED ssh-follow", "# END EMBEDDED ssh-follow"),
 )
 
 

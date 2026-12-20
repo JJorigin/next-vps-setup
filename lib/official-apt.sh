@@ -337,7 +337,11 @@ check_origins() {
         n++
     } END{exit(bad||n==0)}' <<< "$output" || die '软件索引未通过 Debian 13 官方来源检查，已停止。'
 }
-strict_update() { apt_run --error-on=any update && check_origins; }
+strict_update() {
+    apt_run --error-on=any update || die '无法完整更新 Debian 官方索引，请检查网络和系统时间。'
+    official_apt_ready || die 'Debian 官方索引不完整，未继续安装软件包。'
+    check_origins
+}
 official_apt_cleanup() {
     local root retired path
     local -a paths=()

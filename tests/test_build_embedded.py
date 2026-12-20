@@ -21,6 +21,7 @@ MARKERS = (
     ("# BEGIN EMBEDDED task-lock", "# END EMBEDDED task-lock"),
     ("# BEGIN NEXT-VPS OFFICIAL APT VIEW", "# END NEXT-VPS OFFICIAL APT VIEW"),
     ("# BEGIN EMBEDDED kernel-identity", "# END EMBEDDED kernel-identity"),
+    ("# BEGIN EMBEDDED ssh-follow", "# END EMBEDDED ssh-follow"),
 )
 
 
@@ -43,6 +44,7 @@ class EmbeddedBuilderTests(unittest.TestCase):
         (self.root / "lib/ssh-notice.sh").write_text("# fresh notice\n", encoding="ascii", newline="\n")
         (self.root / "lib/task-lock.sh").write_text("# fresh task lock\n", encoding="ascii", newline="\n")
         (self.root / "lib/kernel-identity.sh").write_text("# fresh kernel identity\n", encoding="ascii", newline="\n")
+        (self.root / "lib/ssh-follow.sh").write_text("# fresh SSH follow\n", encoding="ascii", newline="\n")
         (self.root / "lib/official-apt.sh").write_text(
             MARKERS[3][0] + "\n# fresh APT\n" + MARKERS[3][1] + "\n", encoding="ascii", newline="\n"
         )
@@ -83,6 +85,7 @@ class EmbeddedBuilderTests(unittest.TestCase):
             self.assertIn(b"# fresh UI\n", payload)
             self.assertIn(b"# fresh notice\n", payload)
             self.assertIn(b"# fresh task lock\n", payload)
+            self.assertIn(b"# fresh SSH follow\n", payload)
             self.assertIn(b"# fresh APT\n", payload)
             self.assertNotIn(b"stale embedded", payload)
             self.assertTrue(payload.endswith(b"# untouched tail\n"))

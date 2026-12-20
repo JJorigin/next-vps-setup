@@ -291,6 +291,26 @@ verify_preserved_swap
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(self.calls.read_text(), "notice:failure\n")
 
+    def test_reserved_table_preflight_uses_exclusive_dry_run(self) -> None:
+        proc = self.run_shell(r'''
+nft() { printf '%s\n' "$*"; }
+fail2ban_table_preflight
+''')
+        self.assertEqual(proc.stdout.splitlines(), [
+            "--check create table inet f2b-next-vps-setup",
+            "--check create table inet f2b-next-vps-ssh",
+        ])
+
+    def test_reserved_table_conflict_or_inspection_failure_stops(self) -> None:
+        for name in ("f2b-next-vps-setup", "f2b-next-vps-ssh"):
+            with self.subTest(name=name):
+                proc = self.run_shell("blocked=" + name + r'''
+nft() { [[ $5 != "$blocked" ]]; }
+fail2ban_table_preflight
+''', check=False)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("inet " + name, proc.stderr)
+
     def test_failing_fail2ban_query_cannot_validate_partial_output(self) -> None:
         proc = self.run_shell(r'''
 wait_fail2ban() { :; }
@@ -304,8 +324,8 @@ fail2ban-client() {
         'get sshd maxretry') echo 5; return 1 ;;
         'get sshd findtime') echo 600 ;;
         'get sshd bantime') echo -1 ;;
-        'get sshd action nftables port') echo 56789 ;;
-        'get sshd action nftables table') echo f2b-next-vps-setup ;;
+        'get sshd action next-vps-ssh port') echo dynamic ;;
+        'get sshd action next-vps-ssh table') echo f2b-next-vps-ssh ;;
         'get sshd journalmatch') echo '_SYSTEMD_UNIT=ssh.service + _COMM=sshd-session' ;;
         'get dbfile') echo /var/lib/fail2ban/fail2ban.sqlite3 ;;
         *) echo 'UNEXPECTED'; return 96 ;;
