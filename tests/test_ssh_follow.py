@@ -22,6 +22,29 @@ class Follow(unittest.TestCase):
         self.collect = self.api["collect"]
         self.base = self.collect({"123"}, line("0.0.0.0", 56789, 123))
 
+    def test_native_rule_must_reject_on_the_expected_port_and_address_family(self):
+        check = LIB.split("<<'NATIVE_PY'\n", 1)[1].split("\ntry:\n    native_rules", 1)[0]
+        exec(compile(check, "native-rules.py", "exec"), self.api)
+        match, payload = self.api["match"], self.api["payload"]
+        chain = ("chain", {"hook": "input", "type": "filter"})
+        def rule(port, proto, source):
+            return ("rule", {"expr": [match(payload("tcp", "dport"), port),
+                                     match(payload(proto, "saddr"), "@" + source), {"reject": {}}]})
+        v4 = rule(56789, "ip", "addr-set-sshd")
+        v6 = rule(56789, "ip6", "addr6-set-sshd")
+        verify = self.api["native_rules"]
+        bans = self.api["addresses"](["192.0.2.7", "2001:db8::7"])
+        self.api["objects"] = Mock(return_value=[chain, v4, v6])
+        verify(56789, set())
+        self.api["objects"].assert_not_called()
+        verify(56789, bans)
+        for entries in ([chain], [v4, v6], [chain, v4], [chain, v6],
+                        [chain, v4, rule(22, "ip6", "addr6-set-sshd")],
+                        [chain, v6, rule(56789, "ip", "addr6-set-sshd")]):
+            self.api["objects"].return_value = entries
+            with self.assertRaises(ValueError):
+                verify(56789, bans)
+
     def test_dynamic_sets_and_explicit_bindings(self):
         rows = (line("0.0.0.0", 22, 1) + line("0.0.0.0", 56789, 2)
                 + line("[::]", 22, 3, "v6only:1") + line("[2001:db8::5]", 23, 4, "v6only:1")
@@ -307,7 +330,7 @@ class Migration(unittest.TestCase):
         import tempfile
         from unittest.mock import patch
         script = (ROOT / "next-vps-setup.sh").read_text(encoding="utf-8")
-        body = script.split("<<'MIGRATION_PY'\n", 1)[1].split("\nMIGRATION_PY\n", 1)[0]
+        body = script.split("<<'GUARD_PY'\n", 1)[1].split("\ntry:\n    guard(", 1)[0]
         lib = {"__name__": "fixture"}
         exec(compile(SOURCE, "next-vps-ssh.py", "exec"), lib)
         exec(compile(body, "migration.py", "exec"), lib)
@@ -315,10 +338,16 @@ class Migration(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "checkpoint"
         self.rows = lib["addresses"](["192.0.2.1", "2001:db8::3"])
-        lib.update(active_bans=Mock(return_value=self.rows), persistent=Mock(return_value=self.rows))
+        lib["subprocess"] = Mock()
+        lib["subprocess"].check_output.side_effect = lambda *a, **kw: " ".join(map(str, self.rows))
         self.lib = lib
         self.boot = Mock(return_value="boot-a")
-        self.migrate = lambda mode: lib["migration"](lib, mode, "task", self.path)
+        self.target = "native"
+        db_patch = patch("sqlite3.connect")
+        self.addCleanup(db_patch.stop)
+        self.db = db_patch.start().return_value
+        self.db.execute.side_effect = lambda *a: [(str(ip),) for ip in self.rows]
+        self.migrate = lambda mode: lib["guard"](self.path, mode, self.target, "task", "56789")
         with patch.object(Path, "read_text", self.boot):
             self.migrate("save")
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
@@ -332,9 +361,25 @@ class Migration(unittest.TestCase):
                 Path, "lstat", return_value=Mock(st_mode=meta.st_mode, st_uid=0, st_nlink=meta.st_nlink)):
             self.migrate("verify")
 
-    def test_new_bans_allowed_and_checkpoint_cleaned(self):
+    def test_new_bans_allowed_checkpoint_retained_until_outer_cleanup(self):
         self.rows.update(self.lib["addresses"](["192.0.2.99"]))
         self.verify()
+        self.assertTrue(self.path.exists())
+
+    def test_wrong_direction_or_task_is_rejected(self):
+        self.target = "follow"
+        with self.assertRaisesRegex(ValueError, "不属于"):
+            self.verify()
+
+    def test_live_and_persistent_must_agree_before_and_after_reboot(self):
+        original = self.path.read_bytes()
+        self.db.execute.side_effect = lambda *a: []
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            self.verify()
+        self.assertEqual(self.path.read_bytes(), original)
+        self.path.unlink()
+        with self.assertRaisesRegex(ValueError, "不一致"):
+            self.migrate("save")
         self.assertFalse(self.path.exists())
 
     def test_empty_replacement_db_or_same_size_substitution_fails(self):
@@ -342,7 +387,7 @@ class Migration(unittest.TestCase):
         self.rows.clear()
         for additions in ([], ["192.0.2.8", "2001:db8::3"]):
             self.rows.update(self.lib["addresses"](additions))
-            with self.assertRaisesRegex(ValueError, "缺失"):
+            with self.assertRaisesRegex(ValueError, "缺少"):
                 self.verify()
             self.assertEqual(before, self.path.read_bytes())
 
@@ -354,7 +399,7 @@ class Migration(unittest.TestCase):
 
     def test_foreign_checkpoint_never_removed(self):
         self.path.write_bytes(self.path.read_bytes()[:-1])
-        with self.assertRaisesRegex(ValueError, "damaged"):
+        with self.assertRaisesRegex(ValueError, "校验失败"):
             self.verify()
         self.assertTrue(self.path.exists())
 
@@ -362,6 +407,6 @@ class Migration(unittest.TestCase):
         target = self.path.with_name("original")
         self.path.rename(target)
         self.path.symlink_to(target)
-        with self.assertRaisesRegex(ValueError, "unsafe"):
+        with self.assertRaisesRegex(ValueError, "权限异常"):
             self.verify()
         self.assertTrue(self.path.is_symlink())

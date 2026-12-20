@@ -127,20 +127,19 @@ class UserInterfaceTests(unittest.TestCase):
         self.assertIn("内核维护 · 后台任务已提交", output)
         self.assertIn("自动重启", output)
         self.assertIn("SSH 连接会断开", output)
-        self.assertIn("SSH 不会自动重连", output)
+        self.assertIn("无需重复运行", output)
         self.assertIn("原账号和端口手动连接", output)
         self.assertIn("3–10 分钟", output)
-        self.assertIn("请勿仅凭等待时间判断完成", output)
+        self.assertIn("先等约", output)
 
     def test_launch_explains_one_time_root_notice_and_result_fallback(self) -> None:
         output = self.run_ui(
             'nv_ui_launch "$1" "$2" "$3" "$4"',
             "系统初始化", "5–10", "/var/lib/setup-result.tsv", "/var/lib/setup/run.log",
         )
-        self.assertIn("通过 SSH 直接登录 root（登录 Shell 为 Bash）", output)
-        self.assertIn("显示一次后自动清理", output)
-        self.assertIn("任务仍在执行时不会报成功", output)
-        self.assertIn("如未看到登录提示", output)
+        self.assertIn("首次用 root 登录 SSH（Bash）", output)
+        self.assertIn("任务结束后", output)
+        self.assertIn("查看结果", output)
         self.assertIn("cat /var/lib/setup-result.tsv", output)
         self.assertIn("tail -f /var/lib/setup/run.log", output)
 

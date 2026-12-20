@@ -489,3 +489,119 @@ nv_follow_check() {
     nv_follow_verify_files && nv_follow_units active &&
         /usr/bin/python3 -I -S "$NV_FOLLOW_PY" check
 }
+
+# Native mode uses only Fail2ban's packaged action. Inspect it in memory
+# during setup / maintenance. No helper or scheduler is installed.
+nv_native_check() {
+    local port=$1 actual
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) &&
+        actual=$(fail2ban-client get sshd action nftables port) &&
+        [[ $actual == "$port" ]] || return 1
+    # Append a read-only check to the stock-mode verifier. Keep the installed
+    # follow payload byte-identical to 2.3 for in-place migration.
+    {
+        nv_follow_content "$NV_FOLLOW_PY" || exit 1
+        cat <<'NATIVE_PY'
+
+def native_rules(port, bans):
+    if not bans:
+        return  # Fail2ban creates the table lazily.
+    needed = {ip.version for ip in bans}
+    hooked = False
+    for kind, obj in objects("chain", "inet", "f2b-next-vps-setup", "f2b-chain"):
+        if kind == "chain":
+            hooked = obj.get("hook") == "input" and obj.get("type") == "filter"
+        elif kind == "rule":
+            expr = obj.get("expr", [])
+            require(len(expr) == 3 and "reject" in expr[-1], "unexpected native SSH rule")
+            require(expr[0] in [match(payload("tcp", "dport"), p) for p in (port, {"set": [port]})],
+                    "wrong native SSH port")
+            for family, proto, name in ((4, "ip", ADDR[0]), (6, "ip6", ADDR[1])):
+                if expr[1] == match(payload(proto, "saddr"), "@" + name):
+                    needed.discard(family)
+                    break
+            else:
+                raise ValueError("unexpected SSH source set")
+    require(hooked and not needed, "missing native SSH enforcement")
+
+
+try:
+    native_rules(int(sys.argv[2]), persistent())
+except Exception as error:
+    sys.exit(f"固定端口的 nftables 规则未通过核验。{error}")
+NATIVE_PY
+    } | /usr/bin/python3 -I -S - legacy "$port" >/dev/null
+}
+
+# Private, single-purpose checkpoint across a planned reboot. Never modify
+# Fail2ban's DB or silently reinstate an address an operator has unbanned.
+nv_ban_guard() {
+    /usr/bin/python3 -I -S - "$1" "$2" "$3" "${S[task_id]}" "$4" <<'GUARD_PY'
+import hashlib, ipaddress, json, os, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+
+def guard(path, operation, target, task, port):
+    def require(ok, msg):
+        if not ok:
+            raise ValueError(msg)
+    require(operation in ("save", "verify", "inspect"), "未知核验操作")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    identity = [task, target, port]
+    old = set()
+    if os.path.lexists(path):
+        meta = path.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and meta.st_nlink == 1
+                and stat.S_IMODE(meta.st_mode) == 0o600, "清单权限异常")
+        digest, _, body = path.read_bytes().partition(b"\n")
+        require(hashlib.sha256(body).hexdigest().encode() == digest, "清单校验失败")
+        record = json.loads(body)
+        require(isinstance(record, list) and len(record) == 3 and record[0] == identity
+                and isinstance(record[1], str) and isinstance(record[2], list),
+                "清单不属于本次操作。若是 2.3 未完成的迁移，请先用原版核验。")
+        old = {str(ipaddress.ip_address(ip)) for ip in record[2]}
+        if operation == "inspect":
+            print("same" if record[1] == boot else "changed")
+            return
+        if operation == "verify":
+            require(record[1] != boot, "尚未重启")
+    else:
+        require(operation == "save", "缺少重启前的封禁清单")
+    raw = subprocess.check_output(["/usr/bin/fail2ban-client", "get", "sshd", "banip"],
+                                  timeout=10, text=True)
+    active = {str(ipaddress.ip_address(ip)) for ip in raw.split()}
+    # Read the durable list again immediately before committing or accepting
+    # the checkpoint. Never accept a transient empty response during startup.
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect("file:/var/lib/fail2ban/fail2ban.sqlite3?mode=ro", uri=True, timeout=1)) as db:
+        rows = db.execute("SELECT ip FROM bips WHERE jail='sshd' AND bantime=-1")
+        require(active == {str(ipaddress.ip_address(r[0])) for r in rows}, "运行名单与永久封禁记录不一致")
+    require(old <= active, f"缺少 {len(old-active)} 条旧封禁。请核对手动解封记录和备份，保留清单。")
+    if operation == "verify":
+        print(f"重启前的 {len(old)} 条永久封禁全部保留。")
+        return
+    data = json.dumps([identity, boot, sorted(active)]).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".next-vps-bans-", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(f"已记录 {len(active)} 条永久封禁。")
+
+
+try:
+    guard(Path(sys.argv[1]), *sys.argv[2:])
+except Exception as error:
+    sys.exit(f"SSH 封禁核验停止。{error}")
+GUARD_PY
+}

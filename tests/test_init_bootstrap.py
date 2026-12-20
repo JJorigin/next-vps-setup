@@ -114,7 +114,7 @@ cp() {
 }
 fresh_fail2ban_preflight() { :; }
 cloud-init() { [[ $1 == status ]] || return 1; printf 'status: disabled\n'; }
-check_ssh() { [[ $1 == 56789 ]]; }
+if [[ -z $TEST_REAL_SSH_PARSER ]]; then check_ssh() { [[ $1 == 56789 ]]; }; fi
 check_sources() { :; }
 check_resources() { :; }
 installed() { [[ $1 == linux-image-6.12.113+deb13-cloud-amd64 ]]; }
@@ -138,6 +138,7 @@ launch_worker() {
         env = os.environ.copy()
         env.update({
             "INIT_LIBRARY": str(self.library), "FIXTURE_ROOT": str(self.root),
+            "TEST_REAL_SSH_PARSER": "yes" if getattr(self, "real_parser", False) else "",
             "DANGER_LOG": str(self.danger_log), "CALLS": str(self.calls),
             "LC_ALL": "C", "PATH": f"{self.bin}:/usr/bin:/bin",
         })
@@ -195,9 +196,29 @@ swap_plan() { [[ $1 == 2107568 && $2 == 2147483648 ]] || return 72; printf 'disk
         self.assertIn("计划创建 2 GiB", review.stdout)
         self.assertEqual(set(self.root.iterdir()), before)
         self.initialize(sample)
-        self.assertEqual(self.read_state(self.state)["format"], "5")
+        self.assertEqual(self.read_state(self.state)["format"], "6")
+        self.assertEqual(self.read_state(self.state)["ssh_protection"], "native")
         self.assertEqual(self.read_state(self.state)["mem_kib"], "2107568")
         self.assertEqual(self.read_state(self.state)["swap_bytes"], "2147483648")
+
+    def test_reject_conflicting_or_duplicated_modes_before_start(self):
+        for args in ("--with-ssh-follow --resume", "--with-ssh-follow --with-ssh-follow",
+                     "--check --enable-ssh-follow", "--disable-ssh-follow --enable-ssh-follow",
+                     "--status --with-ssh-follow", "--enable-ssh-follow --with-ssh-follow"):
+            with self.subTest(args=args):
+                out = self.run_shell("main " + args, check=False)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertNotIn("Root is required", out.stderr)
+                self.assertFalse(self.result.exists())
+
+    def test_follow_mode_saved_and_strictly_validated(self):
+        self.run_shell("initialize_task /root/next-vps-setup.sh start follow", terminal=True)
+        self.assertEqual(self.read_state(self.state)["ssh_protection"], "follow")
+        self.run_shell('parse_state "$STATE_FILE"; [[ ${S[ssh_protection]} == follow ]]')
+        original = self.state.read_text()
+        for replacement in ("", "auto", "native extra"):
+            self.state.write_text(original.replace("ssh_protection\tfollow", "ssh_protection\t" + replacement))
+            self.assertNotEqual(self.run_shell('parse_state "$STATE_FILE"', check=False).returncode, 0)
 
     def test_check_rejects_partial_reads_without_creating_a_task(self) -> None:
         for cmd in ("configured_ssh_port() { echo 56789; return 9; }",
@@ -294,7 +315,8 @@ verify_preserved_swap
     def test_reserved_table_preflight_uses_exclusive_dry_run(self) -> None:
         proc = self.run_shell(r'''
 nft() { printf '%s\n' "$*"; }
-fail2ban_table_preflight
+fail2ban_table_preflight native
+fail2ban_table_preflight follow
 ''')
         self.assertEqual(proc.stdout.splitlines(), [
             "--check create table inet f2b-next-vps-setup",
@@ -306,7 +328,7 @@ fail2ban_table_preflight
             with self.subTest(name=name):
                 proc = self.run_shell("blocked=" + name + r'''
 nft() { [[ $5 != "$blocked" ]]; }
-fail2ban_table_preflight
+if [[ $blocked == f2b-next-vps-setup ]]; then fail2ban_table_preflight native; else fail2ban_table_preflight follow; fi
 ''', check=False)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("inet " + name, proc.stderr)
@@ -331,10 +353,45 @@ fail2ban-client() {
         *) echo 'UNEXPECTED'; return 96 ;;
     esac
 }
-verify_fail2ban
+verify_fail2ban follow
 ''', check=False)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("无法完整读取 Fail2ban", proc.stderr)
+
+    def test_native_action_requires_exact_live_port_before_ban_checks(self):
+        for port, status in [("22", 0), ("56789", 1), ("56789,22", 0), ("", 0), ("56789", 0)]:
+            with self.subTest(port=port, status=status):
+                proc = self.run_shell(r'''
+NV_FOLLOW_PY=fixture
+nv_follow_content() { echo 'import sys; persistent = lambda: set()'; }
+fail2ban-client() {
+    [[ $* == 'get sshd action nftables port' ]] || return 98
+    echo "$answer"
+    return "$status"
+}
+''' + f"answer='{port}' status={status}\nnv_native_check 56789", check=False)
+                self.assertEqual(proc.returncode == 0, port == "56789" and status == 0)
+
+    def test_listenaddress_and_current_session_must_match(self):
+        # Use the real parser, replacing only the absolute executable in the fixture.
+        self.real_parser = True
+        original = self.library.read_text()
+        self.library.write_text(original.replace("/usr/sbin/sshd", "sshd_fixture"))
+        for extra, live, session, good in [
+            ("", 56789, 56789, True), ("listenaddress [::]:22", 56789, 56789, False),
+            ("", 22, 56789, False), ("", 56789, 22, False)]:
+            with self.subTest(extra=extra, live=live, session=session):
+                proc = self.run_shell(f"extra='{extra}' live={live} session={session}\n" + r'''
+nv_task_require_ssh_boot() { :; }
+sshd_fixture() {
+    [[ $1 == -t ]] && return 0
+    printf 'port 22\nlistenaddress 127.0.0.1:56789\nlistenaddress [::1]:56789\n%s\n' "$extra"
+}
+ss() { printf 'LISTEN 0 128 [::1]:%s [::]:* users:(("sshd",pid=123,fd=1))\n' "$live"; }
+SSH_CONNECTION="::1 55555 ::1 $session"
+check_ssh 56789
+''', check=False)
+                self.assertEqual(proc.returncode == 0, good, proc.stderr)
 
     def test_cleanup_rechecks_entry_after_apt_cleanup(self) -> None:
         proc = self.run_shell(r'''

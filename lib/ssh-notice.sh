@@ -127,6 +127,17 @@ nv_notice_lock() {
     exec 8<"$NV_NOTICE_LOCK_DIR" || return 1
     command flock -x "$@" 8
 }
+nv_notice_clock() {
+    [[ $NV_NOTICE_APP == next-vps-setup && $NV_NOTICE_KIND == success ]] || return 0
+    local current
+    # One bounded, local read. Never start an NTP client or wait for a server.
+    current=$(/usr/bin/timeout -k 0.1s 0.5s /usr/bin/timedatectl show -p NTPSynchronized --value 2>/dev/null) || current=unknown
+    case $current in
+        yes) printf '  系统时间已同步。\n' ;;
+        no) printf '  登录时尚未同步时间，稍后可用 timedatectl 查看。\n' ;;
+        *) printf '  暂时无法查询校时状态，可用 timedatectl 查看。\n' ;;
+    esac
+}
 nv_notice_consume_v2() (
     nv_notice_is_root || exit 0
     [[ -n ${SSH_CONNECTION:-} && $- == *i* ]] || exit 0
@@ -145,13 +156,14 @@ nv_notice_consume_v2() (
             mv -T -- "$NV_NOTICE_PENDING" "$NV_NOTICE_CLAIMED" || { nv_notice_warn '无法标记本次通知'; exit 0; }
             sync -f "$NV_NOTICE_DIR" || { nv_notice_warn '通知标记未能持久保存'; exit 0; }
             cat -- "$NV_NOTICE_CLAIMED" || { nv_notice_warn '通知输出未完成'; exit 0; }
+            nv_notice_clock
         fi
     fi
     nv_notice_cleanup_locked || nv_notice_warn "通知文件尚未清理完成：$NV_NOTICE_HOOK"
     exit 0
 )
 nv_notice_render_hook() {
-    local format=${1:-2}
+    local format=${1:-3}
     local -a shared=(nv_notice_is_root nv_notice_owner nv_notice_id nv_notice_sha nv_notice_warn nv_notice_plain
         nv_notice_safe_dir nv_notice_paths nv_notice_terminal nv_notice_validate_dir nv_notice_cleanup_locked)
     printf '# next-vps-ssh-notice %s\n' "$format" || return 1
@@ -167,7 +179,13 @@ nv_notice_render_hook() {
         printf 'nv_notice_consume\n)\n'
     else
         printf 'NV_NOTICE_LOCK_DIR=%q\n' "$NV_NOTICE_LOCK_DIR" || return 1
-        declare -f "${shared[@]}" nv_notice_lock_dir_ok nv_notice_lock nv_notice_consume_v2 || return 1
+        declare -f "${shared[@]}" nv_notice_lock_dir_ok nv_notice_lock || return 1
+        if [[ $format == 2 ]]; then
+            # Reproduce a prior hook as data only, without executing it.
+            declare -f nv_notice_consume_v2 | sed '/^[[:space:]]*nv_notice_clock;*[[:space:]]*$/d' || return 1
+        else
+            declare -f nv_notice_clock nv_notice_consume_v2 || return 1
+        fi
         printf 'nv_notice_consume_v2\n)\n'
     fi
 }
@@ -178,6 +196,7 @@ nv_notice_load_existing() {
     case $first in
         '# next-vps-ssh-notice 1') format=1 ;;
         '# next-vps-ssh-notice 2') format=2 ;;
+        '# next-vps-ssh-notice 3') format=3 ;;
         *) return 1 ;;
     esac
     while IFS=$'\t' read -r key value extra; do
@@ -212,20 +231,14 @@ nv_notice_stage_name() {
     esac
 }
 nv_notice_text() {
-    local kind=$1 stage=$2 ntp=$3 entry=$4 swap=${5:-not-recorded} result log title
+    local kind=$1 stage=$2 entry=$4 swap=${5:-not-recorded} result log title
     result=/var/lib/$NV_NOTICE_APP-result.tsv
     if [[ $NV_NOTICE_APP == next-vps-setup ]]; then log=/var/lib/next-vps-setup/next-vps-setup.log; title='VPS 初始化'
     else log=/var/lib/next-vps-kernel-update/run.log; title='内核维护'; fi
-    printf '\n╭──────────────────────────────────────────────╮\n' || return 1
     if [[ $kind == success ]]; then
-        printf '  ✓ %s已完成\n' "$title" || return 1
-        printf '  状态：成功；必需步骤和最终核查已通过，可继续使用服务器。\n' || return 1
+        printf '\n  ✓ %s已完成，重启核验通过。\n' "$title" || return 1
     else
-        printf '  ✗ %s已停止\n' "$title" || return 1
-        printf '  状态：失败，任务未完成，请先查看原因。\n  出错阶段：%s\n' "$(nv_notice_stage_name "$stage")" || return 1
-    fi
-    if [[ $ntp == unsynchronized || $ntp == unavailable ]]; then
-        printf '  ⚠ 时间同步警告：尚未确认同步，沿用系统当前时间。\n' || return 1
+        printf '\n  ✗ %s已停止\n  出错阶段：%s\n' "$title" "$(nv_notice_stage_name "$stage")" || return 1
     fi
     if [[ $kind == success ]]; then
         case $swap in
@@ -234,14 +247,14 @@ nv_notice_text() {
             skip-space) printf '  ⚠ Swap：磁盘空闲不足，本次跳过新建。\n' || return 1 ;;
             skip-filesystem) printf '  ⚠ Swap：文件系统不支持自动创建，本次跳过新建。\n' || return 1 ;;
         esac
-        printf '  如需查看详细记录：\n    cat %s\n' "$result" || return 1
+        printf '  查看记录  cat %s\n' "$result" || return 1
     else
         printf '  下一步：查看失败详情。\n    tail -n 100 %s\n' "$log" || return 1
         printf '  文件日志缺失时可查看服务启动记录。\n    journalctl -u %s.service -n 100 --no-pager\n' "$NV_NOTICE_APP" || return 1
         printf '  修复原因后，使用同版本文件恢复：\n    bash %s --resume\n' "$entry" || return 1
         printf '  如入口已被清理，先上传同版本脚本到上述原路径。\n' || return 1
     fi
-    printf '  此为一次性通知；读取后自动清理通知文件。\n╰──────────────────────────────────────────────╯\n\n'
+    return 0
 }
 nv_notice_install() (
     set -Eeuo pipefail

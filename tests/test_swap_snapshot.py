@@ -245,6 +245,7 @@ systemctl() {
 }
 fail2ban-client() { [[ $# == 2 && $1 == status && $2 == sshd ]]; }
 ssh_listening() { return 0; }
+check_follow_if_installed() { return 0; }
 balloon_mode() { printf 'module\n'; }
 modprobe() {
     [[ $# == 3 && $1 == -n && $2 == -v && $3 == virtio_balloon ]] || die 'Unexpected modprobe call.'

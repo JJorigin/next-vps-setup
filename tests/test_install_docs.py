@@ -11,7 +11,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ("README.md", "docs/kernel-update.md")
+DOCS = ("README.md", "docs/kernel-update.md", "docs/ssh-follow.md")
 
 
 def download_name(block):
@@ -42,6 +42,9 @@ class InstallDocsTests(unittest.TestCase):
             self.assertIn(f'{base}/{name} -o "$tmp" &&', block)
             self.assertIn(f"""'{digest}' "$tmp" | sha256sum -c - &&""", block)
             self.assertLess(block.index("sha256sum"), block.index("chmod 700"))
+            if path == "README.md":
+                self.assertNotIn("bash /root/", block)
+                self.assertTrue(block.strip().endswith("\n)"))
             self.assertIn(f'mv -T --no-copy --update=none-fail -- "$tmp" /root/{name}', block)
             seen.append((path, name, service))
         self.assertCountEqual(seen, [
@@ -51,17 +54,67 @@ class InstallDocsTests(unittest.TestCase):
             ("docs/kernel-update.md", "next-vps-kernel-update.sh", "cdn"),
         ])
 
-    def test_download_never_initializes_a_migrating_server(self):
-        blocks = [block.strip() for path, block in examples() if path == "README.md"]
-        for block in blocks:
-            if "curl -fL" in block:
-                self.assertTrue(block.endswith("\n)"))
-                self.assertNotIn("bash /root/", block)
-        upgrade = "bash /root/next-vps-setup.sh --enable-ssh-follow"
-        self.assertEqual(blocks.count(upgrade), 2)
-        self.assertLess(blocks.index(upgrade), blocks.index("systemctl reboot"))
-        self.assertEqual(blocks[blocks.index("systemctl reboot") + 1], upgrade)
-        self.assertIn("bash /root/next-vps-setup.sh --check", blocks)
+    def test_migration_only_offers_explicit_switch_and_manual_reboot(self):
+        blocks = [block.strip() for path, block in examples() if path == "docs/ssh-follow.md"]
+        for flag in ("--enable-ssh-follow", "--disable-ssh-follow"):
+            cmd = "bash /root/next-vps-setup.sh " + flag
+            self.assertEqual(blocks.count(cmd), 1)
+            self.assertLess(blocks.index(cmd), blocks.index("systemctl reboot"))
+        self.assertNotIn("bash /root/next-vps-setup.sh", blocks)
+        self.assertNotIn("bash /root/next-vps-setup.sh --check", blocks)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
+    def test_local_upload_checks_before_execution(self):
+        seen = []
+        for path, block in examples():
+            if "sha256sum -c next-vps-" not in block:
+                continue
+            base = "next-vps-kernel-update" if path == "docs/kernel-update.md" else "next-vps-setup"
+            name = base + ".sh"
+            digest = base + ".sha256"
+            data = (ROOT / name).read_bytes()
+            checksum = (ROOT / digest).read_text()
+            self.assertEqual(checksum.strip(), hashlib.sha256(data).hexdigest() + "  " + name)
+            cmd = block.strip()
+            prefix = f"cd /root &&\nsha256sum -c {digest} &&\nchmod 700 {name}"
+            self.assertTrue(cmd.startswith(prefix))
+            suffix = cmd[len(prefix):]
+            if path != "docs/kernel-update.md":
+                self.assertFalse(suffix)
+            else:
+                self.assertEqual(suffix, f" &&\nbash /root/{name} --check")
+            seen.append((path, suffix.endswith("--with-ssh-follow")))
+            for case in ("ok", "missing", "missing-hash", "corrupt"):
+                with self.subTest(path=path, case=case), tempfile.TemporaryDirectory() as tmp:
+                    target = Path(tmp, name)
+                    if case != "missing":
+                        target.write_bytes(data if case != "corrupt" else b"incomplete")
+                        target.chmod(0o600)
+                    if case != "missing-hash":
+                        Path(tmp, digest).write_text(checksum)
+                    # Never invoke real delivery code from this fixture.
+                    snippet = 'bash() { touch checked; }\n' + cmd.replace("/root", '"$TEST_DIR"')
+                    proc = subprocess.run(["bash", "--noprofile", "--norc", "-c", snippet],
+                                          capture_output=True, timeout=5,
+                                          env={"TEST_DIR": tmp, "PATH": "/usr/bin:/bin"})
+                    self.assertEqual(proc.returncode == 0, case == "ok", proc.stderr)
+                    self.assertEqual(Path(tmp, "checked").exists(), bool(suffix) and case == "ok")
+                    if target.exists():
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o700 if case == "ok" else 0o600)
+        self.assertCountEqual(seen, [(DOCS[0], False), (DOCS[1], False), (DOCS[2], False)])
+
+    def test_readme_separates_new_and_existing_servers(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        upgrade = readme.split("## 已有机器\n", 1)[1].split("\n## ", 1)[0]
+        self.assertNotIn("bash /root/next-vps-setup.sh\n", upgrade)
+        self.assertNotIn("--check", upgrade)
+        for option in ("--enable-ssh-follow", "--disable-ssh-follow"):
+            self.assertIn("bash /root/next-vps-setup.sh " + option, upgrade)
+        self.assertIn("再次执行", upgrade)
+        self.assertIn("systemctl reboot", upgrade)
+        for option in ("", " --with-ssh-follow"):
+            self.assertIn(f"bash /root/next-vps-setup.sh --check{option}\n", readme)
+            self.assertIn(f"bash /root/next-vps-setup.sh{option}\n", readme)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
     def test_documented_shell_syntax(self):

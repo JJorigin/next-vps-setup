@@ -382,6 +382,7 @@ nv_task_require_ssh_boot() { :; }
 systemctl() { return 0; }
 fail2ban-client() { return 0; }
 ssh_listening() { return 0; }
+check_follow_if_installed() { return 0; }
 balloon_mode() { printf 'absent\n'; }
 SYS_DIR=$FIXTURE_ROOT/sys
 S[config_sha]=fixture-config
@@ -490,6 +491,7 @@ strict_update() { die 'Verification unexpectedly requires a current index.'; }
 candidate() { printf '6.12.116-1\n'; }
 apt_run() { [[ $* == check ]] || die 'Unexpected APT command.'; printf 'apt-check\n'; }
 verify_preserved() { printf 'preserved\n'; }
+nv_ban_guard() { [[ $2 == verify && $3 == kernel ]]; }
 verify_target
 '''
         self.assertEqual(self.run_bash(body).stdout.splitlines(), ["local-target", "apt-check", "preserved"])
@@ -1242,6 +1244,7 @@ sync() { :; }
 systemctl() { printf 'systemctl:%s\n' "$*" >> "$CALLS"; }
 verify_installed_target() { :; }
 verify_preserved() { :; }
+nv_ban_guard() { [[ $2 == save && $3 == kernel ]]; }
 verify_target() {
     boot_ready "${S[boot_before]}" "$(boot_id)" "${S[target_abi]}" "$(uname -r)" || die 'mock wrong boot/kernel'
 }

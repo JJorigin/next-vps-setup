@@ -101,24 +101,41 @@ nv_notice_safe_dir() {
         proc = self.login()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("VPS 初始化已完成", proc.stdout)
-        self.assertIn("状态：成功", proc.stdout)
+        self.assertIn("重启核验通过", proc.stdout)
         self.assertIn("cat /var/lib/next-vps-setup-result.tsv", proc.stdout)
         self.assert_notice_gone()
         self.assertEqual(self.receipt.read_bytes(), before)
 
-    def test_unsynchronized_success_has_warning_without_becoming_failure(self) -> None:
+    def test_time_status_at_login_is_separate_from_the_receipt(self) -> None:
         self.write_receipt()
         self.install(ntp="unsynchronized")
         proc = self.login()
-        self.assertIn("状态：成功", proc.stdout)
-        self.assertIn("时间同步警告", proc.stdout)
+        self.assertIn("重启核验通过", proc.stdout)
+        self.assertNotIn("时间同步警告", proc.stdout)
+        self.assertRegex(proc.stdout, "系统时间已同步|登录时尚未同步时间|暂时无法查询校时状态")
         self.assert_notice_gone()
+
+    def test_current_clock_wins_even_after_an_unsynchronized_boot(self):
+        for command, expected in [("echo yes", "系统时间已同步"), ("echo no", "登录时尚未同步"),
+                                  ("echo yes; exit 2", "暂时无法查询"), ("sleep 10", "暂时无法查询")]:
+            with self.subTest(command=command):
+                stub = self.root / "timedatectl"
+                stub.write_text("#!/bin/bash\n" + command + "\n")
+                stub.chmod(0o700)
+                code = MODULE.read_text().split("nv_notice_clock() {", 1)[1].split("\n}", 1)[0]
+                code = code.replace("/usr/bin/timedatectl", str(stub))
+                import time
+                start = time.monotonic()
+                proc = self.shell("NV_NOTICE_APP=next-vps-setup NV_NOTICE_KIND=success\n"
+                                  + "nv_notice_clock() {" + code + "\n}\nnv_notice_clock\n")
+                self.assertLess(time.monotonic() - start, 3)
+                self.assertIn(expected, proc.stdout)
 
     def test_failure_shows_stage_journal_and_resume_command_then_cleans(self) -> None:
         self.write_receipt(phase="configure", status="running", failed="yes")
         self.install(kind="failure", stage="configure", ntp="unavailable")
         proc = self.login()
-        self.assertIn("状态：失败", proc.stdout)
+        self.assertIn("已停止", proc.stdout)
         self.assertIn("出错阶段：配置系统基础设置", proc.stdout)
         self.assertIn("tail -n 100 /var/lib/next-vps-setup/next-vps-setup.log", proc.stdout)
         self.assertIn("journalctl -u next-vps-setup.service -n 100 --no-pager", proc.stdout)
@@ -155,10 +172,10 @@ nv_notice_safe_dir() {
     def test_failure_notice_not_consumed_before_failed_receipt_is_durable(self) -> None:
         self.write_receipt(phase="install", status="running")
         self.install(kind="failure", stage="install")
-        self.assertNotIn("状态：失败", self.login().stdout)
+        self.assertNotIn("已停止", self.login().stdout)
         self.assertTrue((self.payload / "notice.txt").exists())
         self.write_receipt(phase="install", status="running", failed="yes")
-        self.assertIn("状态：失败", self.login().stdout)
+        self.assertIn("已停止", self.login().stdout)
         self.assert_notice_gone()
 
     def test_old_or_malformed_result_never_consumes_current_notice(self) -> None:
@@ -280,8 +297,8 @@ source "$HOOK"
         self.assertNotEqual(previous, self.hook.read_bytes())
         self.write_receipt(task=NEXT_TASK)
         proc = self.login()
-        self.assertIn("状态：成功", proc.stdout)
-        self.assertNotIn("状态：失败", proc.stdout)
+        self.assertIn("重启核验通过", proc.stdout)
+        self.assertNotIn("已停止", proc.stdout)
         self.assert_notice_gone()
 
     def test_legacy_hook_is_verified_replaced_and_cannot_consume_new_notice(self) -> None:
@@ -300,7 +317,7 @@ nv_notice_render_hook 1 > "$NV_NOTICE_HOOK"
         self.write_receipt(task=NEXT_TASK)
         proc = self.login(body=f'source "{previous}"')
         self.assertNotIn("已完成", proc.stdout)
-        self.assertTrue(self.hook.read_bytes().startswith(b"# next-vps-ssh-notice 2\n"))
+        self.assertTrue(self.hook.read_bytes().startswith(b"# next-vps-ssh-notice 3\n"))
         self.assertIn("已完成", self.login().stdout)
         self.assert_notice_gone()
 
@@ -329,8 +346,8 @@ nv_notice_render_hook 1 > "$NV_NOTICE_HOOK"
         self.write_receipt()
         self.install()
         proc = self.login()
-        self.assertIn("可继续使用服务器", proc.stdout)
-        self.assertIn("如需查看详细记录", proc.stdout)
+        self.assertIn("重启核验通过", proc.stdout)
+        self.assertIn("查看记录", proc.stdout)
         self.assertNotIn("下一条命令", proc.stdout)
         self.assertNotIn(TASK, proc.stdout)
         self.assert_notice_gone()

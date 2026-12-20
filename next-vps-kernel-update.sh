@@ -1,9 +1,9 @@
 #!/bin/bash
-# next-vps-kernel-update 2.3 -- Debian 13 official-kernel maintenance.
+# next-vps-kernel-update 3.0 -- Debian 13 official-kernel maintenance.
 # Save under /root; run with bash and an absolute path. No network tuning.
 # Functions may be sourced by the isolated test harness; main is not then run.
 
-VERSION=2.3
+VERSION=3.0
 BASE=/var/lib/next-vps-kernel-update
 STATE=$BASE/state.tsv
 WORKER=$BASE/worker.sh
@@ -54,16 +54,12 @@ nv_ui_launch() {
     local title=$1 minutes=$2 receipt=$3 log=$4
     nv_ui_heading "$title · 后台任务已提交"
     printf '%s\n' \
-        '  请留意：任务会自动重启，SSH 连接会断开。' \
-        '  SSH 不会自动重连，需要使用原账号和端口手动连接。' \
-        "  首次断线后，可先等待约 $minutes 分钟再连接。" \
-        '  下载或启动较慢时会更久，请勿仅凭等待时间判断完成。' \
+        '  系统会自动重启，SSH 连接会断开。无需重复运行。' \
+        "  断线后先等约 $minutes 分钟，用原账号和端口手动连接。" \
+        '  任务结束后，首次用 root 登录 SSH（Bash）会显示结果。' \
         '' \
-        '  成功或失败后，通过 SSH 直接登录 root（登录 Shell 为 Bash）会显示结果。' \
-        '  此提示显示一次后自动清理；任务仍在执行时不会报成功。' \
-        '' \
-        '  如未看到登录提示，查看任务结果：' "    cat $receipt" \
-        '  执行中的详细进度：' "    tail -f $log"
+        "  查看结果  cat $receipt" \
+        "  查看进度  tail -f $log"
     printf '%s\n\n' '============================================================'
 }
 nv_ui_stopped() {
@@ -203,6 +199,17 @@ nv_notice_lock() {
     exec 8<"$NV_NOTICE_LOCK_DIR" || return 1
     command flock -x "$@" 8
 }
+nv_notice_clock() {
+    [[ $NV_NOTICE_APP == next-vps-setup && $NV_NOTICE_KIND == success ]] || return 0
+    local current
+    # One bounded, local read. Never start an NTP client or wait for a server.
+    current=$(/usr/bin/timeout -k 0.1s 0.5s /usr/bin/timedatectl show -p NTPSynchronized --value 2>/dev/null) || current=unknown
+    case $current in
+        yes) printf '  系统时间已同步。\n' ;;
+        no) printf '  登录时尚未同步时间，稍后可用 timedatectl 查看。\n' ;;
+        *) printf '  暂时无法查询校时状态，可用 timedatectl 查看。\n' ;;
+    esac
+}
 nv_notice_consume_v2() (
     nv_notice_is_root || exit 0
     [[ -n ${SSH_CONNECTION:-} && $- == *i* ]] || exit 0
@@ -221,13 +228,14 @@ nv_notice_consume_v2() (
             mv -T -- "$NV_NOTICE_PENDING" "$NV_NOTICE_CLAIMED" || { nv_notice_warn '无法标记本次通知'; exit 0; }
             sync -f "$NV_NOTICE_DIR" || { nv_notice_warn '通知标记未能持久保存'; exit 0; }
             cat -- "$NV_NOTICE_CLAIMED" || { nv_notice_warn '通知输出未完成'; exit 0; }
+            nv_notice_clock
         fi
     fi
     nv_notice_cleanup_locked || nv_notice_warn "通知文件尚未清理完成：$NV_NOTICE_HOOK"
     exit 0
 )
 nv_notice_render_hook() {
-    local format=${1:-2}
+    local format=${1:-3}
     local -a shared=(nv_notice_is_root nv_notice_owner nv_notice_id nv_notice_sha nv_notice_warn nv_notice_plain
         nv_notice_safe_dir nv_notice_paths nv_notice_terminal nv_notice_validate_dir nv_notice_cleanup_locked)
     printf '# next-vps-ssh-notice %s\n' "$format" || return 1
@@ -243,7 +251,13 @@ nv_notice_render_hook() {
         printf 'nv_notice_consume\n)\n'
     else
         printf 'NV_NOTICE_LOCK_DIR=%q\n' "$NV_NOTICE_LOCK_DIR" || return 1
-        declare -f "${shared[@]}" nv_notice_lock_dir_ok nv_notice_lock nv_notice_consume_v2 || return 1
+        declare -f "${shared[@]}" nv_notice_lock_dir_ok nv_notice_lock || return 1
+        if [[ $format == 2 ]]; then
+            # Reproduce a prior hook as data only, without executing it.
+            declare -f nv_notice_consume_v2 | sed '/^[[:space:]]*nv_notice_clock;*[[:space:]]*$/d' || return 1
+        else
+            declare -f nv_notice_clock nv_notice_consume_v2 || return 1
+        fi
         printf 'nv_notice_consume_v2\n)\n'
     fi
 }
@@ -254,6 +268,7 @@ nv_notice_load_existing() {
     case $first in
         '# next-vps-ssh-notice 1') format=1 ;;
         '# next-vps-ssh-notice 2') format=2 ;;
+        '# next-vps-ssh-notice 3') format=3 ;;
         *) return 1 ;;
     esac
     while IFS=$'\t' read -r key value extra; do
@@ -288,20 +303,14 @@ nv_notice_stage_name() {
     esac
 }
 nv_notice_text() {
-    local kind=$1 stage=$2 ntp=$3 entry=$4 swap=${5:-not-recorded} result log title
+    local kind=$1 stage=$2 entry=$4 swap=${5:-not-recorded} result log title
     result=/var/lib/$NV_NOTICE_APP-result.tsv
     if [[ $NV_NOTICE_APP == next-vps-setup ]]; then log=/var/lib/next-vps-setup/next-vps-setup.log; title='VPS 初始化'
     else log=/var/lib/next-vps-kernel-update/run.log; title='内核维护'; fi
-    printf '\n╭──────────────────────────────────────────────╮\n' || return 1
     if [[ $kind == success ]]; then
-        printf '  ✓ %s已完成\n' "$title" || return 1
-        printf '  状态：成功；必需步骤和最终核查已通过，可继续使用服务器。\n' || return 1
+        printf '\n  ✓ %s已完成，重启核验通过。\n' "$title" || return 1
     else
-        printf '  ✗ %s已停止\n' "$title" || return 1
-        printf '  状态：失败，任务未完成，请先查看原因。\n  出错阶段：%s\n' "$(nv_notice_stage_name "$stage")" || return 1
-    fi
-    if [[ $ntp == unsynchronized || $ntp == unavailable ]]; then
-        printf '  ⚠ 时间同步警告：尚未确认同步，沿用系统当前时间。\n' || return 1
+        printf '\n  ✗ %s已停止\n  出错阶段：%s\n' "$title" "$(nv_notice_stage_name "$stage")" || return 1
     fi
     if [[ $kind == success ]]; then
         case $swap in
@@ -310,14 +319,14 @@ nv_notice_text() {
             skip-space) printf '  ⚠ Swap：磁盘空闲不足，本次跳过新建。\n' || return 1 ;;
             skip-filesystem) printf '  ⚠ Swap：文件系统不支持自动创建，本次跳过新建。\n' || return 1 ;;
         esac
-        printf '  如需查看详细记录：\n    cat %s\n' "$result" || return 1
+        printf '  查看记录  cat %s\n' "$result" || return 1
     else
         printf '  下一步：查看失败详情。\n    tail -n 100 %s\n' "$log" || return 1
         printf '  文件日志缺失时可查看服务启动记录。\n    journalctl -u %s.service -n 100 --no-pager\n' "$NV_NOTICE_APP" || return 1
         printf '  修复原因后，使用同版本文件恢复：\n    bash %s --resume\n' "$entry" || return 1
         printf '  如入口已被清理，先上传同版本脚本到上述原路径。\n' || return 1
     fi
-    printf '  此为一次性通知；读取后自动清理通知文件。\n╰──────────────────────────────────────────────╯\n\n'
+    return 0
 }
 nv_notice_install() (
     set -Eeuo pipefail
@@ -784,7 +793,12 @@ check_initialization() {
     local size format
     plain_file "$INIT_RESULT" && size=$(stat -c %s -- "$INIT_RESULT") && [[ $size =~ ^[0-9]{1,5}$ ]] &&
         (( size <= 16384 )) && format=$(receipt_field "$INIT_RESULT" format) &&
-        [[ $format == 3 || $format == 4 || $format == 5 ]] || die 'A completed, supported next-vps-setup receipt is required.'
+        [[ $format =~ ^[3456]$ ]] || die 'A completed, supported next-vps-setup receipt is required.'
+    if [[ $format == 6 ]]; then
+        local mode
+        mode=$(receipt_field "$INIT_RESULT" ssh_protection) && [[ $mode == native || $mode == follow ]] ||
+            die '初始化回执中的 SSH 防护模式无效。'
+    fi
     [[ $(receipt_field "$INIT_RESULT" phase) == 'done' && $(receipt_field "$INIT_RESULT" result_status) == complete && $(receipt_field "$INIT_RESULT" failed) == no ]] || die 'Initialization has not completed.'
     [[ $(receipt_field "$INIT_RESULT" machine_id) == "$(cat /etc/machine-id)" ]] || die 'Initialization receipt belongs to another machine.'
     [[ ! -e /var/lib/next-vps-setup && ! -L /var/lib/next-vps-setup &&
@@ -1741,6 +1755,122 @@ nv_follow_check() {
     nv_follow_verify_files && nv_follow_units active &&
         /usr/bin/python3 -I -S "$NV_FOLLOW_PY" check
 }
+
+# Native mode uses only Fail2ban's packaged action. Inspect it in memory
+# during setup / maintenance. No helper or scheduler is installed.
+nv_native_check() {
+    local port=$1 actual
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) &&
+        actual=$(fail2ban-client get sshd action nftables port) &&
+        [[ $actual == "$port" ]] || return 1
+    # Append a read-only check to the stock-mode verifier. Keep the installed
+    # follow payload byte-identical to 2.3 for in-place migration.
+    {
+        nv_follow_content "$NV_FOLLOW_PY" || exit 1
+        cat <<'NATIVE_PY'
+
+def native_rules(port, bans):
+    if not bans:
+        return  # Fail2ban creates the table lazily.
+    needed = {ip.version for ip in bans}
+    hooked = False
+    for kind, obj in objects("chain", "inet", "f2b-next-vps-setup", "f2b-chain"):
+        if kind == "chain":
+            hooked = obj.get("hook") == "input" and obj.get("type") == "filter"
+        elif kind == "rule":
+            expr = obj.get("expr", [])
+            require(len(expr) == 3 and "reject" in expr[-1], "unexpected native SSH rule")
+            require(expr[0] in [match(payload("tcp", "dport"), p) for p in (port, {"set": [port]})],
+                    "wrong native SSH port")
+            for family, proto, name in ((4, "ip", ADDR[0]), (6, "ip6", ADDR[1])):
+                if expr[1] == match(payload(proto, "saddr"), "@" + name):
+                    needed.discard(family)
+                    break
+            else:
+                raise ValueError("unexpected SSH source set")
+    require(hooked and not needed, "missing native SSH enforcement")
+
+
+try:
+    native_rules(int(sys.argv[2]), persistent())
+except Exception as error:
+    sys.exit(f"固定端口的 nftables 规则未通过核验。{error}")
+NATIVE_PY
+    } | /usr/bin/python3 -I -S - legacy "$port" >/dev/null
+}
+
+# Private, single-purpose checkpoint across a planned reboot. Never modify
+# Fail2ban's DB or silently reinstate an address an operator has unbanned.
+nv_ban_guard() {
+    /usr/bin/python3 -I -S - "$1" "$2" "$3" "${S[task_id]}" "$4" <<'GUARD_PY'
+import hashlib, ipaddress, json, os, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+
+def guard(path, operation, target, task, port):
+    def require(ok, msg):
+        if not ok:
+            raise ValueError(msg)
+    require(operation in ("save", "verify", "inspect"), "未知核验操作")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    identity = [task, target, port]
+    old = set()
+    if os.path.lexists(path):
+        meta = path.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and meta.st_nlink == 1
+                and stat.S_IMODE(meta.st_mode) == 0o600, "清单权限异常")
+        digest, _, body = path.read_bytes().partition(b"\n")
+        require(hashlib.sha256(body).hexdigest().encode() == digest, "清单校验失败")
+        record = json.loads(body)
+        require(isinstance(record, list) and len(record) == 3 and record[0] == identity
+                and isinstance(record[1], str) and isinstance(record[2], list),
+                "清单不属于本次操作。若是 2.3 未完成的迁移，请先用原版核验。")
+        old = {str(ipaddress.ip_address(ip)) for ip in record[2]}
+        if operation == "inspect":
+            print("same" if record[1] == boot else "changed")
+            return
+        if operation == "verify":
+            require(record[1] != boot, "尚未重启")
+    else:
+        require(operation == "save", "缺少重启前的封禁清单")
+    raw = subprocess.check_output(["/usr/bin/fail2ban-client", "get", "sshd", "banip"],
+                                  timeout=10, text=True)
+    active = {str(ipaddress.ip_address(ip)) for ip in raw.split()}
+    # Read the durable list again immediately before committing or accepting
+    # the checkpoint. Never accept a transient empty response during startup.
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect("file:/var/lib/fail2ban/fail2ban.sqlite3?mode=ro", uri=True, timeout=1)) as db:
+        rows = db.execute("SELECT ip FROM bips WHERE jail='sshd' AND bantime=-1")
+        require(active == {str(ipaddress.ip_address(r[0])) for r in rows}, "运行名单与永久封禁记录不一致")
+    require(old <= active, f"缺少 {len(old-active)} 条旧封禁。请核对手动解封记录和备份，保留清单。")
+    if operation == "verify":
+        print(f"重启前的 {len(old)} 条永久封禁全部保留。")
+        return
+    data = json.dumps([identity, boot, sorted(active)]).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".next-vps-bans-", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(f"已记录 {len(active)} 条永久封禁。")
+
+
+try:
+    guard(Path(sys.argv[1]), *sys.argv[2:])
+except Exception as error:
+    sys.exit(f"SSH 封禁核验停止。{error}")
+GUARD_PY
+}
 # END EMBEDDED ssh-follow
 
 candidate() { apt_cache policy "$1" | awk '$1=="Candidate:"{n++;v=$2} END{if(n!=1||v=="(none)")exit 1; print v}'; }
@@ -1820,23 +1950,22 @@ check_follow_if_installed() {
     local path
     path=/var/lib/next-vps-ssh-migration.pending
     if [[ -e $path || -L $path ]]; then
-        die '请先用初始化脚本的 --enable-ssh-follow 完成 2.2 迁移核验。'
+        die '请先用原切换命令完成 SSH 防护核验。'
     fi
     for path in "${NV_FOLLOW_FILES[@]}" /etc/fail2ban/jail.d/zz-next-vps-ssh.local; do
         if [[ -e $path || -L $path ]]; then nv_follow_check; return; fi
     done
-    if [[ -f /etc/fail2ban/jail.d/99-next-vps-setup.local ]]; then
-        local status=0
-        grep -Fq next-vps-ssh /etc/fail2ban/jail.d/99-next-vps-setup.local || status=$?
-        [[ $status == 1 ]] || return 1
-    fi
+    local ports
+    plain_file /etc/fail2ban/jail.d/99-next-vps-setup.local &&
+        ports=$(/usr/sbin/sshd -T | awk '$1=="listenaddress"{n=split($2,a,":");print a[n]}' | sort -u) &&
+        nv_native_check "$ports"
 }
 snapshot() {
     /usr/sbin/sshd -t
     nv_task_require_ssh_boot /etc/systemd/system /etc/ssh
     systemctl is-active --quiet fail2ban.service || die 'Fail2ban must already be running.'
     ssh_listening && fail2ban-client status sshd >/dev/null || die 'SSH listeners or the SSH jail are not ready.'
-    check_follow_if_installed || die 'SSH 端口自动跟随未通过检查，未启动内核维护。'
+    check_follow_if_installed || die 'SSH 监听、Fail2ban 防护端口或封禁记录不一致，未启动内核维护。'
     S[services]=ssh.service,fail2ban.service
     if systemctl is-active --quiet x-ui.service; then S[services]=${S[services]},x-ui.service; fi
     S[ssh_sha]=$(ssh_hash); S[swap_sha]=$(swap_hash); S[config_sha]=$(config_hash)
@@ -1911,6 +2040,9 @@ verify_target() {
     # must not invalidate local verification or an interrupted purge.
     if [[ ${S[phase]} != cleanup ]]; then apt_run check; fi
     verify_preserved
+    if [[ ${S[phase]} != cleanup ]]; then
+        nv_ban_guard "$BASE/sshd.bans" verify kernel - || die '重启后原有封禁未通过核验，停止清理。'
+    fi
 }
 
 unit_content() {
@@ -1943,7 +2075,7 @@ verify_owned() {
     for f in "$BASE"/* "$BASE"/.[!.]* "$BASE"/..?*; do
         [[ -e $f || -L $f ]] || continue
         case $f in
-            "$WORKER"|"$STATE"|"$LOG"|"$BASE/owner") plain_file "$f" || die 'Unsafe task file.' ;;
+            "$WORKER"|"$STATE"|"$LOG"|"$BASE/owner"|"$BASE/sshd.bans") plain_file "$f" || die 'Unsafe task file.' ;;
             "$STATE.next") plain_file "$f" && [[ $(stat -c %a -- "$f") == 600 ]] || die 'Unsafe task state staging file.' ;;
             *) die "Unknown task residual: $f" ;;
         esac
@@ -2105,6 +2237,7 @@ cleanup() {
     verify_owned
     official_apt_cleanup
     [[ ! -e $STATE.next ]] || rm -- "$STATE.next"
+    [[ ! -e $BASE/sshd.bans ]] || rm -- "$BASE/sshd.bans"
     rm -- "$STATE" "$BASE/owner" "$WORKER"
     [[ ! -e $LOG ]] || rm -- "$LOG"
     rmdir -- "$BASE"
@@ -2161,6 +2294,7 @@ worker() {
                 current_boot=$(boot_id) || die 'Cannot read the current boot ID.'
                 if [[ ${S[reboots]} == 0 || ( ${S[boot_before]} == "$current_boot" && ${S[reboot_retry]} == yes ) ]]; then
                     verify_installed_target; verify_preserved
+                    nv_ban_guard "$BASE/sshd.bans" save kernel -
                     S[boot_before]=$current_boot; S[reboots]=1; S[reboot_retry]=no; save_state
                     nv_ui_heading '即将自动重启 · 旧内核暂时保留'
                     note '新内核启动核验通过后才会清理旧版本。请稍后使用原 SSH 账号和端口手动重连。'
@@ -2192,7 +2326,7 @@ print_status() {
 print_previous_status() {
     local version meta abi
     previous_complete &&
-        version=$(receipt_field "$RESULT" version) && [[ $version =~ ^(1\.(1(\.1)?|[2-5])|2\.[012])$ ]] &&
+        version=$(receipt_field "$RESULT" version) && [[ $version =~ ^(1\.(1(\.1)?|[2-5])|2\.[0123])$ ]] &&
         meta=$(receipt_field "$RESULT" meta) && abi=$(receipt_field "$RESULT" target_abi) &&
         abi_ok "$meta" "$abi" || return 1
     printf '旧版内核维护回执（%s）\n结果：已完成。\n当时核验的内核：%s\n' "$version" "$abi"
@@ -2269,7 +2403,7 @@ resume_task() {
         for f in "$BASE"/* "$BASE"/.[!.]* "$BASE"/..?*; do
             [[ -e $f || -L $f ]] || continue
             case $f in
-                "$WORKER"|"$STATE"|"$LOG"|"$BASE/owner") plain_file "$f" || die 'Unsafe recovery file.' ;;
+                "$WORKER"|"$STATE"|"$LOG"|"$BASE/owner"|"$BASE/sshd.bans") plain_file "$f" || die 'Unsafe recovery file.' ;;
                 "$STATE.next") plain_file "$f" && [[ $(stat -c %a -- "$f") == 600 ]] || die 'Unsafe task state staging file.' ;;
                 *) die 'Unknown recovery residual.' ;;
             esac

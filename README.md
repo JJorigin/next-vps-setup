@@ -1,147 +1,168 @@
 # next-vps-setup
 
-**2.3 · 一键初始化 Debian 13 VPS，保留现有 SSH 账号、密码、认证方式和端口。**
+**3.0 · Debian 13 VPS 一键初始化**
 
-| 你的机器 | 操作 |
+默认让 Fail2ban 保护你填写并核验通过的 SSH 端口。保留原有 SSH 账号、密码、认证方式和端口。固定端口模式不安装跟随脚本、事件监听或定时器。
+
+| 你的情况 | 操作 |
 |---|---|
-| 刚装好 Debian 13 | [首次初始化](#首次初始化) |
-| 已用 2.2 初始化，想让 Fail2ban 自动跟随 SSH 端口 | [从 2.2 升级](#从-22-升级) |
-| 只想升级官方内核并清理旧内核 | [内核维护](docs/kernel-update.md) |
-| 旧任务失败或尚未完成 | [用原版本恢复](#失败后怎么办) |
+| 刚装好系统，SSH 端口固定 | [下载脚本](#下载脚本) → [首次初始化](#首次初始化) |
+| 新机经常换 SSH 端口 | [下载脚本](#下载脚本) → [可选的自动跟随](#可选的自动跟随) |
+| 已用 2.2 或 2.3 初始化 | [2.2 和 2.3 用户升级说明](#已有机器) |
+| 只要更新官方内核和清理旧内核 | [内核维护](docs/kernel-update.md) |
 
 ## 运行前
 
-适用于 Debian 13 amd64、systemd 虚拟机，使用 Debian 官方 cloud 或标准内核、`initramfs-tools` 和开机自启的 `ssh.service`。请用 root 操作，确认 `/root` 仅 root 可访问，备份数据，准备好商家控制台，并放行当前 SSH 端口。
+- 适用于 Debian 13 amd64、systemd 虚拟机，使用官方 cloud 或标准内核、`initramfs-tools` 和开机自启的 `ssh.service`。首次初始化要求单一 SSH 端口、未安装 Fail2ban、cloud-init 已完成。请先查看[适用范围](docs/ssh-follow.md#适用范围)。
+- 使用 root 交互终端，确保 `/root` 仅 root 能访问。备份数据，准备好商家控制台，确认当前 SSH 端口已放行。批量装机前请先选同配置机器试装和重连。
+- 需要直连 `deb.debian.org` 和 `security.debian.org` 的 TCP 80。脚本使用隔离的 Debian 官方源和签名校验，保留原软件源。请勿同时运行其他 APT 任务。
 
-- 首次初始化需要单个 SSH 端口、交互终端和未安装 Fail2ban 的新系统。请先等待 cloud-init 完成。使用 `ssh.socket`、多实例 sshd、不同内外端口映射或每次启动重写 hosts 的镜像，请先核对[适用范围](docs/ssh-follow.md)。
-- 初始化和内核维护均使用独立的 Debian 官方软件源及签名校验，保留系统原有源配置。需能直连 `deb.debian.org` 和 `security.debian.org` 的 TCP 80。请勿与其他 APT 任务同时运行。
-- **批量装机前，先选一台同配置机器完成安装、重连和业务检查。** 两个工具均可能重启系统，SSH 需要手动重连。
+## 下载脚本
 
-## 下载 2.3
+新装和切换 SSH 防护使用同一个脚本。下面任选一种方式。**下载不会启动初始化，也不会覆盖同名文件。** 已有文件时先确认是否有未完成的任务。
 
-首次初始化和从 2.2 升级使用同一份脚本。已有 `curl` 和 CA 证书可跳过这一步。若系统源可信且可用，缺少时执行
+若缺少 `curl` 或 CA 证书，且系统软件源可信，可先执行
 
 ```bash
 apt-get --error-on=any update &&
 apt-get install -y --no-install-recommends --no-remove curl ca-certificates
 ```
 
-下列下载方式任选一种。命令只下载并校验文件，不执行初始化。校验失败或目标文件已存在时停止，先检查原因。也可以从 [GitHub Release](https://github.com/JJorigin/next-vps-setup/releases/tag/2.3) 下载脚本和校验文件，上传至 `/root` 后执行 `cd /root && sha256sum -c next-vps-setup.sha256 && chmod 700 next-vps-setup.sh`。请勿使用 `curl | bash`。
-
-**GitHub 下载**
+### GitHub
 
 ```bash
 (
   tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://raw.githubusercontent.com/JJorigin/next-vps-setup/2.3/next-vps-setup.sh -o "$tmp" &&
-  printf '%s  %s\n' '4cf99237c86e1df9c489837d2e34a172920e5f3f8f4bd60ec752c6849544decf' "$tmp" | sha256sum -c - &&
+    https://raw.githubusercontent.com/JJorigin/next-vps-setup/3.0/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' 'b8205e87bbf42b8588ab742e159a2ef438d5a1c22785599c1e7ff23b8d166163' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
 )
 ```
 
-**jsDelivr 下载**
+### jsDelivr
 
 ```bash
 (
   tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
   trap 'rm -f -- "$tmp"' EXIT
   curl -fL --retry 3 --connect-timeout 15 \
-    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@2.3/next-vps-setup.sh -o "$tmp" &&
-  printf '%s  %s\n' '4cf99237c86e1df9c489837d2e34a172920e5f3f8f4bd60ec752c6849544decf' "$tmp" | sha256sum -c - &&
+    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@3.0/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' 'b8205e87bbf42b8588ab742e159a2ef438d5a1c22785599c1e7ff23b8d166163' "$tmp" | sha256sum -c - &&
   chmod 700 "$tmp" &&
   mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
 )
 ```
 
-## 从 2.2 升级
+### 手动上传
 
-**已完成官方 2.2 初始化的机器无需重新初始化。** 如果不需要自动跟随 SSH 端口，可以继续使用现有配置。此升级只切换 SSH 防护，保留原初始化回执、永久封禁数据库、主机名、Swap 和内核。
-
-1. 确认 SSH 和 Fail2ban 正常，原版 SSH 防护配置未改动，没有待恢复的任务。先做整机快照或一致的数据库备份，保留控制台。按上方说明下载 2.3，执行
+也可从 [3.0 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/3.0) 下载 `next-vps-setup.sh` 和 `next-vps-setup.sha256`，上传至 `/root` 后校验。此方式无需 curl。
 
 ```bash
-bash /root/next-vps-setup.sh --enable-ssh-follow
+cd /root &&
+sha256sum -c next-vps-setup.sha256 &&
+chmod 700 next-vps-setup.sh
 ```
-
-2. 看到 **已配置** 后，在维护窗口执行下方命令。此时仍使用旧规则。迁移期间请勿修改端口、手动解封或重载防火墙。
-
-```bash
-systemctl reboot
-```
-
-3. 重新连接原 SSH 端口，再执行一次核验
-
-```bash
-bash /root/next-vps-setup.sh --enable-ssh-follow
-```
-
-应看到 **迁移前的 N 条永久封禁全部保留** 和 **当前监听和永久封禁核对通过**。新增加的封禁允许保留。脚本核对通过后清理迁移临时名单，原始回执仍记录当初的端口。迁移入口可自行归档。
-
-如提示缺少旧记录、清单不存在或配置冲突，请先查看[迁移和恢复说明](docs/ssh-follow.md)。不要清空数据库、手动删表或重新初始化。
 
 ## 首次初始化
 
-[下载脚本](#下载-23)后，先查看内存、SSH 端口、内核系列和 Swap 计划。预检不安装软件、不创建 Swap、不重启，也不验证网络连通性。
+**仅用于新系统。** 下载成功后先检查 SSH、内存、Swap 计划和内核系列。预检不安装软件、不安排重启，也不测试网络。希望以后自动跟随端口时，请直接使用[可选的自动跟随](#可选的自动跟随)。
 
 ```bash
 bash /root/next-vps-setup.sh --check
 ```
 
-看到 `CHECK_OK` 且计划符合预期后开始安装。输入主机名和当前 SSH 端口，端口仅用于核验。
+看到 `CHECK_OK` 并确认计划后，执行下方命令。输入主机名和**当前 SSH 端口**，例如 `56789`。端口与配置或监听不符时会停止。
 
 ```bash
 bash /root/next-vps-setup.sh
 ```
 
-**任务在后台执行，期间可能多次重启。SSH 断开后先等约 5～10 分钟，再手动重连。** 下载和磁盘写入较慢时需要更久。完成或失败后，下一次通过 SSH 直接登录 root 的交互式 Bash 会显示一次结果。也可以查看
+**后台任务可能多次重启。SSH 断开后请等约 5～10 分钟再手动连接。** 下载或磁盘慢时可能更久。任务结束后，首次通过 SSH 直接登录 root 交互式 Bash 会显示一次结果。也可查看
 
 ```bash
 cat /var/lib/next-vps-setup-result.tsv
 ```
 
-同时出现 `phase done`、`failed no`、`result_status complete` 表示完成。成功后清理本次入口、临时任务和私有 APT 缓存，保留系统配置和回执。
+`phase done`、`failed no`、`result_status complete` 三项同时满足代表完成。成功后清理本次入口、临时任务和私有 APT 缓存。回执保存验收当时的状态，登录提示重新查询校时状态。若显示尚未同步，稍后运行 `timedatectl` 查看，校时延迟不影响初始化完成。
 
-### 初始化内容
+## 可选的自动跟随
+
+**新装时二选一。** 如要自动跟随，请用下面这组命令代替上面的预检和安装。核对 `CHECK_OK` 后再执行第二段。
+
+```bash
+bash /root/next-vps-setup.sh --check --with-ssh-follow
+```
+
+```bash
+bash /root/next-vps-setup.sh --with-ssh-follow
+```
+
+自动模式通过 systemd 触发短时检查，约每 5 分钟复核，无新增常驻进程。端口生效到规则更新有时间差。[查看防护与换端口说明](docs/ssh-follow.md)
+
+## 已有机器
+
+**2.2 和 2.3 用户无需重新初始化。** 3.0 是按需运行的工具。保留现有防护无需操作，后续可直接用 [3.0 内核维护工具](docs/kernel-update.md)。旧任务尚未完成时，先用原版处理。
+
+| 原配置 | 想保留原模式 | 想切换模式 |
+|---|---|---|
+| 2.2 固定端口 | 无需操作 | 开启自动跟随 |
+| 2.3 自动跟随，含从 2.2 开启的机器 | 无需操作 | 关闭跟随，保护当前单一端口 |
+
+如需切换，先做整机快照或一致的数据库备份，确认商家控制台可用。按上方[下载脚本](#下载脚本)完成下载，**不要执行首次初始化**。以下命令只选一条。
+
+开启自动跟随
+
+```bash
+bash /root/next-vps-setup.sh --enable-ssh-follow
+```
+
+关闭自动跟随
+
+```bash
+bash /root/next-vps-setup.sh --disable-ssh-follow
+```
+
+只有提示已配置并要求重启时，才在维护窗口执行
+
+```bash
+systemctl reboot
+```
+
+重连原 SSH 端口后，**再次执行刚才选中的同一条命令**。看到旧封禁全部保留和“SSH 防护切换完成”后再改端口或维护内核。切换保留原回执与 Fail2ban 数据库。期间请勿手动解封或重载防火墙。
+
+缺少旧地址会停止验收。请保留清单、数据库和备份，按[切换说明](docs/ssh-follow.md#切换模式)排查。
+
+## 初始化内容
 
 | 项目 | 设置 |
 |---|---|
-| 软件和内核 | 更新官方软件包和原系列最新稳定内核，不换第三方内核 |
-| 主机名与时间 | 自填主机名，时区 `Asia/Kuala_Lumpur`（UTC+8）。网络校时失败时提醒并继续 |
-| SSH 防护 | 同一来源 10 分钟内匹配 5 次失败事件后永久封禁。Fail2ban 使用 nftables，仅拦截被封来源新建的 SSH 连接 |
-| 气球驱动 | 禁用模块式 `virtio_balloon` 并重启检查，遇到内建驱动时停止 |
-| 磁盘 Swap | 保留已有 Swap。新建时 `vm.swappiness=10`、优先级 10 |
+| 软件和内核 | 更新官方软件包及原系列最新稳定内核，不换第三方内核 |
+| 时间 | `Asia/Kuala_Lumpur`（UTC+8），尽力同步 |
+| SSH 防护 | 同一来源 10 分钟内匹配 5 次失败事件后永久封禁。使用 nftables，固定模式改端口后需同步调整 Fail2ban |
+| 气球驱动 | 禁用模块式 `virtio_balloon` 并重启检查，遇到内建驱动停止 |
+| 磁盘 Swap | 保留已有设置。新建时优先级 10、`vm.swappiness=10` |
 
-### Swap 容量和空间
+按 `MemTotal` 向上取整，最低 1 GiB，每档含 64 MiB 容差。512 MiB 配 1 GiB，1.5 GiB 和 2.01 GiB 配 2 GiB，2.5 GiB 配 3 GiB。
 
-按 `MemTotal` 向上取整至 GiB，至少 1 GiB。每档允许多出 64 MiB，含边界。例如 512 MiB、890 MiB 配 1 GiB，1.5 GiB、2.01 GiB 配 2 GiB，2.5 GiB 配 3 GiB。
+根分区需至少 2 GiB 空闲和 10,000 个空闲 inode，`/var/lib` 至少 1 GiB 空闲，`/boot` 至少 200 MiB 空闲，可用内存至少 128 MiB。新建 Swap 需要可写的本地 ext4，`/var/lib` 所在分区需有目标容量加 1 GiB 和 16 MiB 余量。同一分区按较高要求计算。
 
-初始要求根分区至少 2 GiB 空闲和 10,000 个空闲 inode，`/var/lib` 至少 1 GiB 空闲，`/boot` 至少 200 MiB 空闲，可用内存至少 128 MiB。新建 Swap 需要 `/var/lib` 所在分区为本地可写 ext4，空闲空间至少为目标容量加 1 GiB 余量和 16 MiB 准备空间。同一分区按较高要求计算。
-
-已有 Swap 请确保重启后仍会启用。内存不超过 1 GiB 且没有活动 Swap 时，无法安全创建会停止。超过 1 GiB 时，满足基础要求但空间不足以创建 Swap 或文件系统不支持时，会记录跳过原因。
-
-## 修改 SSH 端口
-
-2.3 初始化或迁移完成后无需再运行同步脚本。先放行新端口并保留旧连接，让 SSH 同时监听新旧端口。用新窗口登录新端口，确认下方检查包含新端口后，再移除旧端口并复查。
-
-```bash
-python3 -I -S /etc/fail2ban/next-vps-ssh.py check
-```
-
-端口变化由 systemd 触发短时同步，约每 5 分钟复核一次，无新增常驻进程。同步有短暂延迟，外部清表后到恢复前有防护空窗。[查看支持范围与故障处理](docs/ssh-follow.md)
+已有活动 Swap 必须能在重启后恢复。内存不超过 1 GiB 且无活动 Swap 时，无法安全新建会停止。超过 1 GiB 时，满足基础要求但空间不足以创建 Swap 或文件系统明确不支持，可记录原因并跳过。
 
 ## 失败后怎么办
 
-保留原文件和日志。**使用同一版本、相同内容、原路径的脚本**，先查看原因，修复后再恢复。只执行对应任务的命令。
+保留日志和状态文件。处理原因后，用**原版本、原内容、原路径**的脚本恢复。入口已清理时先重新上传原文件。不要用新脚本接管旧任务。
 
-| 任务 | 查看日志 | 恢复 |
-|---|---|---|
-| 初始化 | `tail -n 80 /var/lib/next-vps-setup/next-vps-setup.log` | `bash /root/next-vps-setup.sh --resume` |
-| 2.2 迁移 | [查看迁移说明](docs/ssh-follow.md) | `bash /root/next-vps-setup.sh --enable-ssh-follow` |
-| 内核维护 | `tail -n 80 /var/lib/next-vps-kernel-update/run.log` | `bash /root/next-vps-kernel-update.sh --resume` |
+```bash
+tail -n 80 /var/lib/next-vps-setup/next-vps-setup.log
+```
 
-初始化或内核维护可用原脚本加 `--status` 查看进度。若清理中断且入口已删除，先将相同文件重新上传到原路径。
+```bash
+bash /root/next-vps-setup.sh --resume
+```
 
-[内核维护与下载](docs/kernel-update.md) · [更新记录](CHANGELOG.md) · [验证范围](docs/kernel-update-audit.md)
+恢复会沿用原防护模式。可用 `--status` 查看任务。切换模式和内核维护请按各自说明处理。
+
+[更新记录](CHANGELOG.md) · [验证范围](docs/kernel-update-audit.md)
