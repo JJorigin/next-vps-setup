@@ -42,7 +42,13 @@ class InstallDocsTests(unittest.TestCase):
             self.assertIn(f'{base}/{name} -o "$tmp" &&', block)
             self.assertIn(f"""'{digest}' "$tmp" | sha256sum -c - &&""", block)
             self.assertLess(block.index("sha256sum"), block.index("chmod 700"))
-            if path == "README.md":
+            if path == "README.md" and service == "cdn":
+                update = "apt-get --error-on=any update || exit 1"
+                install = "apt-get install -y --no-install-recommends --no-remove curl ca-certificates || exit 1"
+                self.assertLess(block.index(update), block.index(install))
+                self.assertLess(block.index(install), block.index("curl -fL"))
+                self.assertTrue(block.endswith(f"\n) &&\nbash /root/{name} --check &&\nbash /root/{name}\n"))
+            elif path == "README.md":
                 self.assertNotIn("bash /root/", block)
                 self.assertTrue(block.strip().endswith("\n)"))
             self.assertIn(f'mv -T --no-copy --update=none-fail -- "$tmp" /root/{name}', block)
@@ -108,13 +114,18 @@ class InstallDocsTests(unittest.TestCase):
         upgrade = readme.split("## 已有机器\n", 1)[1].split("\n## ", 1)[0]
         self.assertNotIn("bash /root/next-vps-setup.sh\n", upgrade)
         self.assertNotIn("--check", upgrade)
-        for option in ("--enable-ssh-follow", "--disable-ssh-follow"):
-            self.assertIn("bash /root/next-vps-setup.sh " + option, upgrade)
+        first = next(block for path, block in examples() if path == "README.md")
+        self.assertIn("apt-get --error-on=any update", first)
+        self.assertNotIn("--with-ssh-follow", first)
+        for version, option in (("2.2", "--enable-ssh-follow"), ("2.3", "--disable-ssh-follow")):
+            section = upgrade.split(f"### {version} 用户\n", 1)[1].split("\n### ", 1)[0]
+            self.assertEqual(re.findall(r"(?m)^bash .*", section),
+                             ["bash /root/next-vps-setup.sh " + option])
         self.assertIn("再次执行", upgrade)
         self.assertIn("systemctl reboot", upgrade)
         for option in ("", " --with-ssh-follow"):
-            self.assertIn(f"bash /root/next-vps-setup.sh --check{option}\n", readme)
-            self.assertIn(f"bash /root/next-vps-setup.sh{option}\n", readme)
+            self.assertIn(f"bash /root/next-vps-setup.sh --check{option} &&\n"
+                          f"bash /root/next-vps-setup.sh{option}\n", readme)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
     def test_documented_shell_syntax(self):
@@ -132,6 +143,17 @@ class InstallDocsTests(unittest.TestCase):
         supports_flags = "none-fail" in subprocess.check_output(
             ["mv", "--help"], text=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
         bootstrap = r'''
+apt-get() {
+    case "$1" in
+        --error-on=any) [[ $CASE != update-error ]] ;;
+        install) [[ $CASE != install-error ]] ;;
+        *) return 93 ;;
+    esac
+}
+bash() {
+    printf '%s\n' "${2:-init}" >> "$TEST_DIR"/calls
+    [[ $CASE != check-error ]]
+}
 curl() {
     [[ ${!#} == "$TEST_DIR"/.next-vps-* ]] || return 93
     case "$CASE" in
@@ -152,19 +174,28 @@ mv() {
         for _, block in examples():
             if "curl -fL" not in block:
                 continue
-            # Take only the download subshell, excluding every bash invocation.
-            download, tail = block.split("\n)", 1)
+            # Neither package management nor the delivery scripts may run.
+            tail = block.split("\n)", 1)[1]
             name = download_name(block)
+            one_click = "apt-get " in block
             if tail.strip():
-                self.assertEqual(tail, f" &&\nbash /root/{name} --check\n")
+                final = f" &&\nbash /root/{name}" if one_click else ""
+                self.assertEqual(tail, f" &&\nbash /root/{name} --check{final}\n")
             self.assertIn(name, ("next-vps-setup.sh", "next-vps-kernel-update.sh"))
             data = (ROOT / name).read_bytes()
-            snippet = bootstrap + download.replace("/root/", '"$TEST_DIR"/') + "\n)\n"
-            for case in ("ok", "corrupt", "failed", "exists", "broken-link"):
+            snippet = bootstrap + block.replace("/root/", '"$TEST_DIR"/').replace("/var/lib/", '"$TEST_DIR"/')
+            cases = ["ok", "corrupt", "failed", "exists", "broken-link"]
+            if one_click:
+                cases += ["receipt", "pending", "update-error", "install-error", "check-error"]
+            for case in cases:
                 with self.subTest(script=name, case=case), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
                     target = Path(tmp) / name
                     source = Path(tmp) / "source"
                     source.write_bytes(data)
+                    if case == "receipt":
+                        Path(tmp, "next-vps-setup-result.tsv").touch()
+                    if case == "pending":
+                        Path(tmp, "next-vps-setup").mkdir()
                     if case == "exists":
                         target.write_bytes(b"preserve")
                     if case == "broken-link":
@@ -175,7 +206,14 @@ mv() {
                              "PATH": "/usr/bin:/bin"})
                     self.assertEqual(proc.returncode == 0, case == "ok", proc.stderr)
                     self.assertEqual(list(Path(tmp).glob(".next-vps-*")), [])
-                    if case == "ok":
+                    calls = Path(tmp, "calls")
+                    expected = []
+                    if tail.strip() and case in ("ok", "check-error"):
+                        expected.append("--check")
+                        if one_click and case == "ok":
+                            expected.append("init")
+                    self.assertEqual(calls.read_text().splitlines() if calls.exists() else [], expected)
+                    if case in ("ok", "check-error"):
                         self.assertEqual(target.read_bytes(), source.read_bytes())
                         self.assertEqual(target.stat().st_mode & 0o777, 0o700)
                     elif case == "exists":

@@ -2,33 +2,51 @@
 
 **3.0 · Debian 13 VPS 一键初始化**
 
-默认让 Fail2ban 保护你填写并核验通过的 SSH 端口。保留原有 SSH 账号、密码、认证方式和端口。固定端口模式不安装跟随脚本、事件监听或定时器。
+默认使用轻量模式。Fail2ban 固定保护当前 SSH 端口，不安装端口跟随组件。SSH 账号、密码、认证方式和端口保持不变。
 
-| 你的情况 | 操作 |
-|---|---|
-| 刚装好系统，SSH 端口固定 | [下载脚本](#下载脚本) → [首次初始化](#首次初始化) |
-| 新机经常换 SSH 端口 | [下载脚本](#下载脚本) → [可选的自动跟随](#可选的自动跟随) |
-| 已用 2.2 或 2.3 初始化 | [2.2 和 2.3 用户升级说明](#已有机器) |
-| 只要更新官方内核和清理旧内核 | [内核维护](docs/kernel-update.md) |
+**已安装 2.2 或 2.3？** 请直接看[旧版升级说明](#已有机器)。只更新内核请用[内核维护工具](docs/kernel-update.md)。
 
-## 运行前
+## 首次初始化
 
-- 适用于 Debian 13 amd64、systemd 虚拟机，使用官方 cloud 或标准内核、`initramfs-tools` 和开机自启的 `ssh.service`。首次初始化要求单一 SSH 端口、未安装 Fail2ban、cloud-init 已完成。请先查看[适用范围](docs/ssh-follow.md#适用范围)。
-- 使用 root 交互终端，确保 `/root` 仅 root 能访问。备份数据，准备好商家控制台，确认当前 SSH 端口已放行。批量装机前请先选同配置机器试装和重连。
-- 需要直连 `deb.debian.org` 和 `security.debian.org` 的 TCP 80。脚本使用隔离的 Debian 官方源和签名校验，保留原软件源。请勿同时运行其他 APT 任务。
+**仅限刚 DD 好的 Debian 13 amd64 虚拟机。** 用 root 登录，确认系统软件源可信、SSH 端口已放行、商家控制台可用。先备份并核对[运行条件](#运行前)，批量部署前选一台试装。
 
-## 下载脚本
-
-新装和切换 SSH 防护使用同一个脚本。下面任选一种方式。**下载不会启动初始化，也不会覆盖同名文件。** 已有文件时先确认是否有未完成的任务。
-
-若缺少 `curl` 或 CA 证书，且系统软件源可信，可先执行
+**默认轻量模式，请整段复制执行。** 命令会安装 curl 和 CA 证书，从 jsDelivr 下载 3.0，校验 SHA256，预检通过后自动开始初始化。按提示输入**主机名**和**当前 SSH 端口**，例如 `56789`。如需自动跟随端口，请改用[手动安装](#新机手动安装)。
 
 ```bash
-apt-get --error-on=any update &&
-apt-get install -y --no-install-recommends --no-remove curl ca-certificates
+(
+  if [ -e /var/lib/next-vps-setup-result.tsv ] || [ -e /var/lib/next-vps-setup ]; then
+    echo '已有初始化记录，请先查看任务状态或旧版升级说明。' >&2
+    exit 1
+  fi
+  apt-get --error-on=any update || exit 1
+  apt-get install -y --no-install-recommends --no-remove curl ca-certificates || exit 1
+  tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
+  trap 'rm -f -- "$tmp"' EXIT
+  curl -fL --retry 3 --connect-timeout 15 \
+    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@3.0/next-vps-setup.sh -o "$tmp" &&
+  printf '%s  %s\n' 'b8205e87bbf42b8588ab742e159a2ef438d5a1c22785599c1e7ff23b8d166163' "$tmp" | sha256sum -c - &&
+  chmod 700 "$tmp" &&
+  mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
+) &&
+bash /root/next-vps-setup.sh --check &&
+bash /root/next-vps-setup.sh
 ```
 
-### GitHub
+预检失败时请先处理报错。已下载并校验通过的脚本可按[手动安装](#新机手动安装)重试，不要覆盖已有文件。
+
+**后台可能多次重启。SSH 断开后等约 5～10 分钟，再用原账号和端口手动重连。** 慢速机器可能更久，请勿重复安装。任务结束后首次通过 SSH 直接登录 root 交互式 Bash 会显示一次结果。
+
+没有看到提示时，执行 `cat /var/lib/next-vps-setup-result.tsv`。`phase done`、`failed no`、`result_status complete` 同时出现表示完成。回执记录验收时的校时状态，登录时会重新查询。当前状态可用 `timedatectl` 查看。
+
+## 已有机器
+
+**2.2 和 2.3 用户无需重装。** 保持现有防护模式无需执行升级命令，后续可直接使用 [3.0 内核维护工具](docs/kernel-update.md)。旧任务未完成时请用原版本恢复。
+
+**只有切换 SSH 防护模式才需要以下步骤。** 先做整机快照或一致的 Fail2ban 数据库备份，确认商家控制台可用。用 `fail2ban-client get sshd actions` 查看当前模式。`nftables` 表示固定端口，`next-vps-ssh` 表示自动跟随。
+
+### 下载脚本
+
+从 GitHub 下载并校验 3.0，不启动初始化。遇到同名文件会停止，请先核对原任务。
 
 ```bash
 (
@@ -42,23 +60,17 @@ apt-get install -y --no-install-recommends --no-remove curl ca-certificates
 )
 ```
 
-### jsDelivr
+<details>
+<summary>缺少 curl 或需手动上传</summary>
+
+系统软件源可信时，先安装下载工具，再执行上面的下载命令。
 
 ```bash
-(
-  tmp=$(mktemp /root/.next-vps-setup.XXXXXX) || exit 1
-  trap 'rm -f -- "$tmp"' EXIT
-  curl -fL --retry 3 --connect-timeout 15 \
-    https://cdn.jsdelivr.net/gh/JJorigin/next-vps-setup@3.0/next-vps-setup.sh -o "$tmp" &&
-  printf '%s  %s\n' 'b8205e87bbf42b8588ab742e159a2ef438d5a1c22785599c1e7ff23b8d166163' "$tmp" | sha256sum -c - &&
-  chmod 700 "$tmp" &&
-  mv -T --no-copy --update=none-fail -- "$tmp" /root/next-vps-setup.sh
-)
+apt-get --error-on=any update &&
+apt-get install -y --no-install-recommends --no-remove curl ca-certificates
 ```
 
-### 手动上传
-
-也可从 [3.0 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/3.0) 下载 `next-vps-setup.sh` 和 `next-vps-setup.sha256`，上传至 `/root` 后校验。此方式无需 curl。
+也可从 [3.0 发布页](https://github.com/JJorigin/next-vps-setup/releases/tag/3.0) 下载 `next-vps-setup.sh` 和 `next-vps-setup.sha256`，手动上传至 `/root` 后执行以下校验。请勿覆盖原任务文件。
 
 ```bash
 cd /root &&
@@ -66,74 +78,68 @@ sha256sum -c next-vps-setup.sha256 &&
 chmod 700 next-vps-setup.sh
 ```
 
-## 首次初始化
+</details>
 
-**仅用于新系统。** 下载成功后先检查 SSH、内存、Swap 计划和内核系列。预检不安装软件、不安排重启，也不测试网络。希望以后自动跟随端口时，请直接使用[可选的自动跟随](#可选的自动跟随)。
+校验通过后，旧版用户按当前模式**只选一组**命令。新机请返回[手动安装](#新机手动安装)。
 
-```bash
-bash /root/next-vps-setup.sh --check
-```
+### 2.2 用户
 
-看到 `CHECK_OK` 并确认计划后，执行下方命令。输入主机名和**当前 SSH 端口**，例如 `56789`。端口与配置或监听不符时会停止。
-
-```bash
-bash /root/next-vps-setup.sh
-```
-
-**后台任务可能多次重启。SSH 断开后请等约 5～10 分钟再手动连接。** 下载或磁盘慢时可能更久。任务结束后，首次通过 SSH 直接登录 root 交互式 Bash 会显示一次结果。也可查看
-
-```bash
-cat /var/lib/next-vps-setup-result.tsv
-```
-
-`phase done`、`failed no`、`result_status complete` 三项同时满足代表完成。成功后清理本次入口、临时任务和私有 APT 缓存。回执保存验收当时的状态，登录提示重新查询校时状态。若显示尚未同步，稍后运行 `timedatectl` 查看，校时延迟不影响初始化完成。
-
-## 可选的自动跟随
-
-**新装时二选一。** 如要自动跟随，请用下面这组命令代替上面的预检和安装。核对 `CHECK_OK` 后再执行第二段。
-
-```bash
-bash /root/next-vps-setup.sh --check --with-ssh-follow
-```
-
-```bash
-bash /root/next-vps-setup.sh --with-ssh-follow
-```
-
-自动模式通过 systemd 触发短时检查，约每 5 分钟复核，无新增常驻进程。端口生效到规则更新有时间差。[查看防护与换端口说明](docs/ssh-follow.md)
-
-## 已有机器
-
-**2.2 和 2.3 用户无需重新初始化。** 3.0 是按需运行的工具。保留现有防护无需操作，后续可直接用 [3.0 内核维护工具](docs/kernel-update.md)。旧任务尚未完成时，先用原版处理。
-
-| 原配置 | 想保留原模式 | 想切换模式 |
-|---|---|---|
-| 2.2 固定端口 | 无需操作 | 开启自动跟随 |
-| 2.3 自动跟随，含从 2.2 开启的机器 | 无需操作 | 关闭跟随，保护当前单一端口 |
-
-如需切换，先做整机快照或一致的数据库备份，确认商家控制台可用。按上方[下载脚本](#下载脚本)完成下载，**不要执行首次初始化**。以下命令只选一条。
-
-开启自动跟随
+保留轻量模式无需操作。仅在需要**开启自动跟随**时，先[确认防护端口](docs/ssh-follow.md#当前保护哪个端口)与当前 SSH 端口一致，再执行以下命令。
 
 ```bash
 bash /root/next-vps-setup.sh --enable-ssh-follow
 ```
 
-关闭自动跟随
+### 2.3 用户
+
+保留自动跟随无需操作。仅在需要**改回轻量模式**时执行，SSH 必须只监听一个端口。从 2.2 开启过跟随的机器也用这条命令。
 
 ```bash
 bash /root/next-vps-setup.sh --disable-ssh-follow
 ```
 
-只有提示已配置并要求重启时，才在维护窗口执行
+### 切换后核对永久封禁
+
+仅在脚本提示已配置并要求重启时，才在维护窗口执行
 
 ```bash
 systemctl reboot
 ```
 
-重连原 SSH 端口后，**再次执行刚才选中的同一条命令**。看到旧封禁全部保留和“SSH 防护切换完成”后再改端口或维护内核。切换保留原回执与 Fail2ban 数据库。期间请勿手动解封或重载防火墙。
+重连原 SSH 端口后，**再次执行上面选中的同一条切换命令**。看到“SSH 防护切换完成，监听和永久封禁核对通过”才算完成。切换会保留原回执和数据库。期间不要改端口、手动解封、重载防火墙或维护内核。
 
-缺少旧地址会停止验收。请保留清单、数据库和备份，按[切换说明](docs/ssh-follow.md#切换模式)排查。
+如果缺少旧封禁，脚本会停止验收。请保留清单、数据库和备份，按[切换说明](docs/ssh-follow.md#切换模式)排查。
+
+## 新机手动安装
+
+<details>
+<summary>展开查看轻量模式和可选的自动跟随模式</summary>
+
+先[下载并校验脚本](#下载脚本)。已校验通过可直接用原文件。以下两种方式只选一种。
+
+默认轻量模式
+
+```bash
+bash /root/next-vps-setup.sh --check &&
+bash /root/next-vps-setup.sh
+```
+
+可选自动跟随模式
+
+```bash
+bash /root/next-vps-setup.sh --check --with-ssh-follow &&
+bash /root/next-vps-setup.sh --with-ssh-follow
+```
+
+自动模式通过 systemd 触发短时检查，约每 5 分钟复核，无新增常驻进程。端口生效到规则更新有时间差。换端口后请[核对防护](docs/ssh-follow.md#实时检查)。
+
+</details>
+
+## 运行前
+
+- 适用于 Debian 13 amd64、systemd 虚拟机，使用官方 cloud 或标准内核、`initramfs-tools` 和开机自启的 `ssh.service`。首次初始化要求单一 SSH 端口、未安装 Fail2ban。如有 cloud-init，请等它完成。
+- 使用 root 交互终端，确保 `/root` 仅 root 能访问。新装前准备好商家控制台。请勿同时运行其他 APT 任务。
+- 一键命令先用系统现有源安装下载工具。初始化脚本随后使用隔离的 Debian 官方源及签名校验，保留原软件源配置。需能直连 `deb.debian.org` 和 `security.debian.org` 的 TCP 80。
 
 ## 初始化内容
 
